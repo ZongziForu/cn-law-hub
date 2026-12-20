@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import csv
 import json
-import re
+import os
 from collections import defaultdict
 
 # ---------------------------------------------------------------------------
@@ -50,7 +50,12 @@ PROVINCE_SHORT = {
 
 MUNICIPALITIES = {"北京市", "天津市", "上海市", "重庆市"}
 PROVINCIAL_SUFFIXES = [
-    "人民代表大会常务委员会", "人民代表大会", "人大常务委员会",
+    "人民代表大会常务委员会",
+    "人民代表大会常委会",
+    "人民代表大会",
+    "人大常务委员会",
+    "人大常委会",
+    "人民政府",
 ]
 
 # ---------------------------------------------------------------------------
@@ -211,16 +216,14 @@ for city in ["西宁市", "海东市", "海北藏族自治州", "黄南藏族自
 for city in ["银川市", "石嘴山市", "吴忠市", "固原市", "中卫市"]:
     CITY_TO_PROVINCE[city] = "宁夏回族自治区"
 
-# 新疆维吾尔自治区 + 兵团 (25)
+# 新疆维吾尔自治区 (14)
 for city in ["乌鲁木齐市", "克拉玛依市", "吐鲁番市", "哈密市",
              "昌吉回族自治州", "博尔塔拉蒙古自治州", "巴音郭楞蒙古自治州",
              "阿克苏地区", "克孜勒苏柯尔克孜自治州", "喀什地区", "和田地区",
-             "伊犁哈萨克自治州", "塔城地区", "阿勒泰地区",
-             "石河子市", "阿拉尔市", "图木舒克市", "五家渠市", "北屯市",
-             "铁门关市", "双河市", "可克达拉市", "昆玉市", "胡杨河市", "新星市"]:
+             "伊犁哈萨克自治州", "塔城地区", "阿勒泰地区"]:
     CITY_TO_PROVINCE[city] = "新疆维吾尔自治区"
 
-# Also add 新疆生产建设兵团 cities
+# 新疆生产建设兵团 (11)
 for city in ["石河子市", "阿拉尔市", "图木舒克市", "五家渠市", "北屯市",
              "铁门关市", "双河市", "可克达拉市", "昆玉市", "胡杨河市", "新星市"]:
     CITY_TO_PROVINCE[city] = "新疆生产建设兵团"
@@ -248,24 +251,47 @@ def _extract_city_from_authority(authority):
 
 
 def _is_provincial_suffix(authority, province):
-    """Check if authority ends with provincial legislative body suffix."""
-    if province in MUNICIPALITIES:
-        return True
+    """Check if authority ends with provincial legislative/gov body suffix."""
     for suffix in PROVINCIAL_SUFFIXES:
         if authority.endswith(f"{province}{suffix}"):
             return True
+    if province in MUNICIPALITIES and authority.strip() == province:
+        return True
     return False
 
 
 NATIONAL_KEYWORDS = [
     "国务院", "全国人民代表大会", "全国人民代表大会常务委员会",
-    "最高人民法院", "最高人民检察院", "中央军事委员会", "国家",
-    "中央军委", "全国人大",
+    "最高人民法院", "最高人民检察院", "中央军事委员会",
+    "中央军委", "全国人大", "中共中央",
+]
+NATIONAL_EXACT_OR_PREFIX = [
+    "国家发展和改革委员会", "国家发改委", "国家市场监督管理总局",
+    "国家税务总局", "国家金融监督管理总局", "国家互联网信息办公室",
+    "国家数据局", "国家统计局", "国家知识产权局", "国家卫生健康委员会",
+    "国家广播电视总局", "国家新闻出版署", "国家文物局", "国家移民管理局",
+    "国家林业和草原局", "国家能源局", "国家国防科技工业局", "国家烟草专卖局",
+    "国家邮政局", "国家药品监督管理局", "国家医疗保障局", "国家疾病预防控制局",
+    "国家粮食和物资储备局", "国家外汇管理局", "国家体育总局", "国家档案局",
+    "国家保密局", "国家密码管理局", "国家国防动员委员会",
 ]
 
 
+def _is_national_authority(authority: str) -> bool:
+    for kw in NATIONAL_KEYWORDS:
+        if kw in authority:
+            return True
+    # Only treat "国家XX" as national when it is not a local branch (e.g. "国家税务总局北京市税务局")
+    has_local_province = _extract_province_from_authority(authority) is not None
+    if not has_local_province:
+        for prefix in NATIONAL_EXACT_OR_PREFIX:
+            if authority == prefix or authority.startswith(prefix):
+                return True
+    return False
+
+
 def classify_by_authority(authority, title=""):
-    """Classify regulation by issuing authority.
+    """Classify regulation by issuing authority (with optional title fallback).
 
     Returns: province, province_short, city, level, is_municipality, authority
     """
@@ -274,22 +300,28 @@ def classify_by_authority(authority, title=""):
         "level": "unknown", "is_municipality": False, "authority": authority,
     }
     if not authority:
+        if title:
+            prov_from_title = _extract_province_from_authority(title)
+            if prov_from_title:
+                result["province"] = prov_from_title
+                result["province_short"] = PROVINCE_SHORT.get(prov_from_title, prov_from_title)
+                result["is_municipality"] = prov_from_title in MUNICIPALITIES
+                result["level"] = "provincial"
+                result["city"] = prov_from_title
         return result
 
     # Strategy 0: National authorities
-    for kw in NATIONAL_KEYWORDS:
-        if kw in authority:
-            result["province"] = "全国"
-            result["province_short"] = "全国"
-            result["city"] = "全国"
-            result["level"] = "national"
-            return result
+    if _is_national_authority(authority):
+        result["province"] = "全国"
+        result["province_short"] = "全国"
+        result["city"] = "全国"
+        result["level"] = "national"
+        return result
 
     # Strategy 1: Try to match province name directly (for provincial-level)
     province = _extract_province_from_authority(authority)
 
     if province:
-        # Found province name in authority -> likely provincial level
         result["province"] = province
         result["province_short"] = PROVINCE_SHORT.get(province, province)
         result["is_municipality"] = province in MUNICIPALITIES
@@ -298,7 +330,7 @@ def classify_by_authority(authority, title=""):
             result["level"] = "provincial"
             result["city"] = province
         else:
-            # Province name present but not at end -> might be city-level with prefix
+            # Province name present but not direct provincial body -> city/district level
             city = _extract_city_from_authority(authority)
             if city.startswith(province):
                 city = city[len(province):].strip()
@@ -308,16 +340,24 @@ def classify_by_authority(authority, title=""):
 
     # Strategy 2: Extract city name, then look up province (for city-level)
     city = _extract_city_from_authority(authority)
-    if city:
-        # Handle edge case: "甘肃省临夏回族自治州物业管理条例" in title
-        # but authority is "临夏回族自治州人大常务委员会"
-        if city in CITY_TO_PROVINCE:
-            province = CITY_TO_PROVINCE[city]
-            result["province"] = province
-            result["province_short"] = PROVINCE_SHORT.get(province, province)
-            result["is_municipality"] = province in MUNICIPALITIES
-            result["level"] = "city"
-            result["city"] = city
+    if city and city in CITY_TO_PROVINCE:
+        province = CITY_TO_PROVINCE[city]
+        result["province"] = province
+        result["province_short"] = PROVINCE_SHORT.get(province, province)
+        result["is_municipality"] = province in MUNICIPALITIES
+        result["level"] = "city"
+        result["city"] = city
+        return result
+
+    # Strategy 3: Fallback to province prefix in title (e.g., autonomous counties)
+    if title:
+        prov_from_title = _extract_province_from_authority(title)
+        if prov_from_title:
+            result["province"] = prov_from_title
+            result["province_short"] = PROVINCE_SHORT.get(prov_from_title, prov_from_title)
+            result["is_municipality"] = prov_from_title in MUNICIPALITIES
+            result["level"] = "city" if city else "provincial"
+            result["city"] = city or prov_from_title
             return result
 
     return result
@@ -358,6 +398,15 @@ def _get_capital(province):
     }.get(province, "")
 
 
+def _normalize_status_code(value):
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def build_existence_matrix(items, province_key="classified_province",
                            city_key="classified_city", level_key="classified_level",
                            status_key="status_code", title_key="title",
@@ -371,10 +420,15 @@ def build_existence_matrix(items, province_key="classified_province",
     for prov in PROVINCE_NAMES_FULL:
         prov_items = by_province.get(prov, [])
         prov_regs = [i for i in prov_items if i.get(level_key) == "provincial"]
-        prov_current = [i for i in prov_regs if i.get(status_key) == 3]
-        prov_historical = [i for i in prov_regs if i.get(status_key) != 3]
+        prov_current = [i for i in prov_regs if _normalize_status_code(i.get(status_key)) == 3]
+        prov_historical = [i for i in prov_regs if _normalize_status_code(i.get(status_key)) in (1, 2)]
+        prov_pending = [i for i in prov_regs if _normalize_status_code(i.get(status_key)) == 4]
         city_regs = [i for i in prov_items if i.get(level_key) == "city"]
-        cities_current = {cr.get(city_key, "") for cr in city_regs if cr.get(status_key) == 3}
+        cities_current = {
+            str(cr.get(city_key)).strip()
+            for cr in city_regs
+            if _normalize_status_code(cr.get(status_key)) == 3 and cr.get(city_key)
+        }
         matrix.append({
             "province": prov, "province_short": PROVINCE_SHORT.get(prov, prov),
             "capital": _get_capital(prov),
@@ -382,11 +436,14 @@ def build_existence_matrix(items, province_key="classified_province",
             "has_provincial_historical": len(prov_historical) > 0,
             "provincial_current_count": len(prov_current),
             "provincial_historical_count": len(prov_historical),
+            "provincial_pending_count": len(prov_pending),
             "provincial_current_titles": "; ".join(
-                f"{i.get(title_key, '')}({i.get(date_key, '')})" for i in prov_current),
+                f"{i.get(title_key) or ''}({i.get(date_key) or ''})" for i in prov_current),
             "provincial_historical_titles": "; ".join(
-                f"{i.get(title_key, '')}({i.get(date_key, '')})" for i in prov_historical),
-            "provincial_current_bbbs": "; ".join(i.get(bbbs_key, "") for i in prov_current),
+                f"{i.get(title_key) or ''}({i.get(date_key) or ''})" for i in prov_historical),
+            "provincial_current_bbbs": "; ".join(
+                str(i.get(bbbs_key) or "") for i in prov_current if i.get(bbbs_key)
+            ),
             "city_count": len(cities_current),
             "cities_with_regulation": ", ".join(sorted(cities_current)) if cities_current else "",
             "total_regulations": len(prov_items),
@@ -422,6 +479,9 @@ def save_existence_matrix(matrix, output_path):
         "provincial_current_bbbs",
         "city_count", "cities_with_regulation", "total_regulations",
     ]
+    parent = os.path.dirname(os.path.abspath(output_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(output_path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
@@ -442,9 +502,14 @@ def main():
             ("北京市人民代表大会常务委员会", "provincial", "北京市", "北京市"),
             ("宁夏回族自治区人大常务委员会", "provincial", "宁夏回族自治区", "宁夏回族自治区"),
             ("广西壮族自治区人大常务委员会", "provincial", "广西壮族自治区", "广西壮族自治区"),
+            ("广东省人民政府", "provincial", "广东省", "广东省"),
+            ("广东省人大常委会", "provincial", "广东省", "广东省"),
             ("广州市人民代表大会常务委员会", "city", "广东省", "广州市"),
+            ("广州市人民政府", "city", "广东省", "广州市"),
             ("临夏回族自治州人大常务委员会", "city", "甘肃省", "临夏回族自治州"),
             ("哈尔滨市人民代表大会常务委员会", "city", "黑龙江省", "哈尔滨市"),
+            ("国家税务总局北京市税务局", "city", "北京市", "国家税务总局北京市税务局"),
+            ("上海市浦东新区人民代表大会常务委员会", "city", "上海市", "浦东新区"),
             ("", "unknown", None, None),
         ]
         all_passed = True
@@ -455,8 +520,14 @@ def main():
                 all_passed = False
             print(f"  [{'PASS' if ok else 'FAIL'}] '{auth}' -> level={r['level']}, prov={r['province']}, city={r['city']}")
         print(f"\n{'All tests passed!' if all_passed else 'Some tests FAILED!'}")
+        if not all_passed:
+            sys.exit(1)
     elif cmd == "--classify":
-        items = json.load(sys.stdin)
+        try:
+            items = json.load(sys.stdin)
+        except json.JSONDecodeError as e:
+            print(f"Error: Invalid JSON input: {e}", file=sys.stderr)
+            sys.exit(2)
         classified = classify_search_results(items)
         json.dump(classified, sys.stdout, ensure_ascii=False, indent=2)
         print()
@@ -464,7 +535,11 @@ def main():
         if len(args) < 2:
             print("Usage: python region_classifier.py --matrix <output.csv>")
             sys.exit(1)
-        items = json.load(sys.stdin)
+        try:
+            items = json.load(sys.stdin)
+        except json.JSONDecodeError as e:
+            print(f"Error: Invalid JSON input: {e}", file=sys.stderr)
+            sys.exit(2)
         matrix = build_existence_matrix(items)
         save_existence_matrix(matrix, args[1])
     else:

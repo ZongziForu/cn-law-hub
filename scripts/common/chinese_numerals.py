@@ -14,17 +14,23 @@ def chinese_to_int(cn: str) -> int:
     if cn in _CN_NUMBERS:
         return _CN_NUMBERS[cn]
     total = 0
+    section = 0
     partial = 0
     for ch in cn:
         val = _CN_NUMERALS.get(ch, 0)
-        if val >= 10:
+        if val == 10000:
+            section = (section + partial) if (section + partial) > 0 else 1
+            total += section * val
+            section = 0
+            partial = 0
+        elif val >= 10:
             if partial == 0:
                 partial = 1
-            total += partial * val
+            section += partial * val
             partial = 0
         else:
             partial = partial * 10 + val if partial else val
-    total += partial
+    total += section + partial
     return total
 
 
@@ -55,6 +61,10 @@ def int_to_chinese(n: int) -> str:
         prefix = int_to_chinese(thous) + "千"
         if rest == 0:
             return prefix
+        if rest < 10:
+            return prefix + "零" + int_to_chinese(rest)
+        if rest < 20:
+            return prefix + "零一" + int_to_chinese(rest)
         if rest < 100:
             return prefix + "零" + int_to_chinese(rest)
         return prefix + int_to_chinese(rest)

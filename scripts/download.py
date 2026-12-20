@@ -21,8 +21,8 @@ Rate Limiting:
   --rps N                Fixed N requests per second (e.g., --rps 3)
 
 Environment:
-  SSL verification is disabled by default. To enable: export NPC_LAW_VERIFY_SSL=1
-  Cache is enabled by default. To disable: export NPC_LAW_NO_CACHE=1
+  SSL verification is enabled by default. To disable: export CN_LAW_VERIFY_SSL=0
+  Cache is enabled by default. To disable: export CN_LAW_NO_CACHE=1
 
 Examples:
   python download.py --search "出租车"
@@ -49,6 +49,7 @@ from common import (
     get_cache,
     http_request,
     init_limiter,
+    sanitize_filename,
 )
 from common import (
     extract_paragraphs_from_docx as _extract_paragraphs_from_docx,
@@ -140,7 +141,8 @@ def search_laws(
         },
     )
     data = resp.json()
-    _cache.set(cache_key, data)
+    if isinstance(data, dict) and data.get("code") == 200:
+        _cache.set(cache_key, data)
     return data
 
 
@@ -154,7 +156,8 @@ def fetch_detail(bbbs_id: str) -> dict:
             "GET", f"{BASE_URL}/law-search/search/flfgDetails", params={"bbbs": bbbs_id}
         )
         data = resp.json() if resp.status_code == 200 else {}
-        _cache.set(cache_key, data)
+        if isinstance(data, dict) and data.get("code") == 200:
+            _cache.set(cache_key, data)
         return data
     except Exception as e:
         print(f"Error fetching detail: {e}", file=sys.stderr)
@@ -205,16 +208,27 @@ def get_download_url(bbbs_id: str, fmt: str = "docx") -> str:
     return url
 
 
+def _looks_like_html(content: bytes, content_type: str = "") -> bool:
+    ct = (content_type or "").lower()
+    if "text/html" in ct:
+        return True
+    head = content.lstrip()[:32].lower()
+    return head.startswith((b"<!doctype html", b"<html", b"<head", b"<body"))
+
+
 def download_file(url: str, output_path: str | None = None) -> str:
     resp = _request("GET", url)
     resp.raise_for_status()
     ct = resp.headers.get("Content-Type", "")
-    if "text/html" in ct and len(resp.content) < 5000:
+    if _looks_like_html(resp.content, ct):
         raise RuntimeError("Server returned HTML instead of file")
     if not output_path:
         cd = resp.headers.get("Content-Disposition", "")
-        m = re.search(r'filename="?([^"]+)"?', cd)
-        output_path = m.group(1) if m else url.split("/")[-1].split("?")[0]
+        m = re.search(r'filename="?([^";\r\n]+)"?', cd)
+        raw_name = m.group(1) if m else url.split("/")[-1].split("?")[0]
+        # Prevent path traversal from server-supplied filename headers/URLs
+        safe_name = sanitize_filename(os.path.basename(raw_name.replace("\\", "/")), fallback="downloaded_file")
+        output_path = safe_name
     assert output_path is not None  # guaranteed by logic above
     parent = os.path.dirname(os.path.abspath(output_path))
     if parent:
@@ -334,17 +348,19 @@ def _download_docx_text(bbbs_id: str) -> tuple:
         url = get_download_url(bbbs_id, "docx")
         resp = _request("GET", url)
         ct = resp.headers.get("Content-Type", "")
-        if "text/html" in ct and len(resp.content) < 5000:
+        if _looks_like_html(resp.content, ct):
             raise RuntimeError("Server returned HTML instead of DOCX")
         docx_bytes = resp.content
+        paragraphs = _extract_paragraphs_from_docx(docx_bytes)
         _cache.set_file(docx_key, docx_bytes)
+        return paragraphs, info
     paragraphs = _extract_paragraphs_from_docx(docx_bytes)
     return paragraphs, info
 
 
 def preview_law(bbbs_id: str):
     raw = fetch_detail(bbbs_id)
-    content_tree = (raw or {}).get("data", {}).get("content", {})
+    content_tree = ((raw or {}).get("data") or {}).get("content") or {}
     detected = _detect_numbering_patterns(content_tree)
     try:
         paragraphs, info = _download_docx_text(bbbs_id)
@@ -377,7 +393,7 @@ def preview_law(bbbs_id: str):
 
 def query_article(bbbs_id: str, query: str | None = None, grep: str | None = None):
     raw = fetch_detail(bbbs_id)
-    content_tree = (raw or {}).get("data", {}).get("content", {})
+    content_tree = ((raw or {}).get("data") or {}).get("content") or {}
     detected = _detect_numbering_patterns(content_tree)
     try:
         paragraphs, info_file = _download_docx_text(bbbs_id)
@@ -440,8 +456,8 @@ def build_parser() -> argparse.ArgumentParser:
         "  --rate-limit adaptive  Adaptive speed with 429 backoff\n"
         "  --rps N                Fixed N req/s (e.g., --rps 3)\n"
         "\nEnvironment:\n"
-        "  NPC_LAW_VERIFY_SSL=1  Enable SSL verification (disabled by default)\n"
-        "  NPC_LAW_NO_CACHE=1    Disable cache",
+        "  CN_LAW_VERIFY_SSL=0   Disable SSL verification (enabled by default)\n"
+        "  CN_LAW_NO_CACHE=1     Disable cache",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--search", metavar="KEYWORD", help="Search by keyword")
@@ -490,7 +506,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cache-stats", action="store_true", help="Show cache stats")
     parser.add_argument("--cache-clear", action="store_true", help="Clear cache")
     parser.add_argument(
-        "output", nargs="?", help="Output path for --download or direct URL mode"
+        "output", nargs="?", help="Output path for --download, article query, or direct URL"
+    )
+    parser.add_argument(
+        "direct_output", nargs="?", help=argparse.SUPPRESS
     )
     return parser
 
@@ -499,14 +518,18 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
 
-    # Initialize rate limiter
-    limiter, forced_mode = init_limiter("auto")
+    if args.page <= 0:
+        parser.error("--page must be a positive integer")
+    if args.size <= 0:
+        parser.error("--size must be a positive integer")
+    if args.rps is not None and args.rps <= 0:
+        parser.error("--rps must be greater than 0")
 
+    # Initialize rate limiter (updates global limiter used by http_request)
     if args.rps is not None:
-        cfg = _RateLimitConfig(fixed_rps=args.rps)
-        limiter = _SmartRateLimiter(cfg)
-        forced_mode = _RateLimitMode.FIXED
+        limiter, forced_mode = init_limiter("fixed", fixed_rps=args.rps)
     else:
+        limiter, forced_mode = init_limiter("auto")
         rl = (args.rate_limit or "auto").lower().strip()
         if rl in ("auto", ""):
             forced_mode = None
@@ -540,8 +563,7 @@ def main():
 
     # Cache management
     if args.no_cache:
-        global _cache
-        _cache = _CacheManager(enabled=False, namespace="npc-law-db")
+        _cache.enabled = False
     if args.cache_stats:
         stats = _cache.stats()
         print(f"Cache: {stats['entries']} entries, {stats['size_kb']} KB")
@@ -554,7 +576,10 @@ def main():
 
     status_filter = None
     if args.status:
-        status_filter = [int(s.strip()) for s in args.status.split(",")]
+        try:
+            status_filter = [int(s.strip()) for s in args.status.split(",") if s.strip()]
+        except ValueError:
+            parser.error(f"Invalid --status value: '{args.status}' (expected comma-separated integers 1-4)")
 
     search_range = 2 if args.range == "content" else 1
     search_type = 1 if args.exact else 2
@@ -569,7 +594,7 @@ def main():
                 parser.error(
                     "Direct mode requires a URL starting with http:// or https://"
                 )
-            download_file(args.output, None)
+            download_file(args.output, args.direct_output)
             return
 
         if args.info:

@@ -2,6 +2,7 @@
 
 import random
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -11,6 +12,13 @@ import requests
 
 from .constants import BASE_BACKOFF, MAX_BACKOFF, MAX_RETRIES, RETRYABLE_STATUS_CODES, VERIFY_SSL
 from .text_utils import format_request_exception, redact_url
+
+_NON_RETRYABLE_EXCEPTIONS = (
+    requests.exceptions.InvalidURL,
+    requests.exceptions.MissingSchema,
+    requests.exceptions.InvalidSchema,
+    requests.exceptions.SSLError,
+)
 
 
 class RateLimitMode(Enum):
@@ -36,6 +44,9 @@ class SmartRateLimiter:
 
     def __init__(self, config: Optional[RateLimitConfig] = None):
         self.cfg = config or RateLimitConfig()
+        if self.cfg.fixed_rps <= 0:
+            raise ValueError("fixed_rps must be greater than 0")
+        self._lock = threading.Lock()
         self.mode: RateLimitMode = RateLimitMode.OFF
         self._current_rps: float = self.cfg.adaptive_initial_rps
         self._consecutive_success: int = 0
@@ -105,42 +116,56 @@ class SmartRateLimiter:
     def acquire(self):
         if self.mode == RateLimitMode.OFF:
             return
-        self._total_requests += 1
-        interval = 1.0 / (self._current_rps if self.mode == RateLimitMode.ADAPTIVE
-                          else self.cfg.fixed_rps)
-        now = time.time()
-        elapsed = now - self._last_request_time
-        if elapsed < interval:
-            time.sleep(interval - elapsed)
-            self._limited_requests += 1
-        self._last_request_time = time.time()
+        with self._lock:
+            self._total_requests += 1
+            rps = (
+                self._current_rps
+                if self.mode == RateLimitMode.ADAPTIVE
+                else self.cfg.fixed_rps
+            )
+            interval = 1.0 / max(rps, 0.01)
+            now = time.time()
+            elapsed = now - self._last_request_time
+            if elapsed < interval:
+                time.sleep(interval - elapsed)
+                self._limited_requests += 1
+            self._last_request_time = time.time()
 
     def report_success(self, response_time_ms: float = 0):
         if self.mode != RateLimitMode.ADAPTIVE:
             return
-        self._consecutive_success += 1
-        self._consecutive_429 = 0
-        if self._consecutive_success >= 5 and response_time_ms < 500:
-            self._current_rps = min(self._current_rps * 1.1, self.cfg.adaptive_max_rps)
-            self._consecutive_success = 0
+        with self._lock:
+            self._consecutive_success += 1
+            self._consecutive_429 = 0
+            if self._consecutive_success >= 5 and response_time_ms < 500:
+                self._current_rps = min(self._current_rps * 1.1, self.cfg.adaptive_max_rps)
+                self._consecutive_success = 0
 
-    def report_429(self):
-        self._429_count += 1
-        self._consecutive_success = 0
-        self._consecutive_429 += 1
-        exp = min(BASE_BACKOFF * (2 ** (self._consecutive_429 - 1)), MAX_BACKOFF)
-        jitter = random.uniform(0, exp * 0.3)
-        backoff = max(0.1, exp + jitter)
-        print(f"  [429] Rate limited. Backing off {backoff:.1f}s..."
-              f" (strike {self._consecutive_429})", file=sys.stderr)
-        time.sleep(backoff)
-        if self.mode == RateLimitMode.ADAPTIVE:
-            self._current_rps = max(self._current_rps * 0.6, self.cfg.adaptive_min_rps)
-            print(f"  [Adaptive] Reduced to {self._current_rps:.1f} req/s", file=sys.stderr)
+    def report_429(self, sleep: bool = True):
+        with self._lock:
+            self._429_count += 1
+            self._consecutive_success = 0
+            self._consecutive_429 += 1
+            exp = min(BASE_BACKOFF * (2 ** (self._consecutive_429 - 1)), MAX_BACKOFF)
+            jitter = random.uniform(0, exp * 0.3)
+            backoff = max(0.1, exp + jitter)
+            strike = self._consecutive_429
+            if self.mode == RateLimitMode.ADAPTIVE:
+                self._current_rps = max(self._current_rps * 0.6, self.cfg.adaptive_min_rps)
+                reduced_rps = self._current_rps
+            else:
+                reduced_rps = None
+        if sleep:
+            print(f"  [429] Rate limited. Backing off {backoff:.1f}s..."
+                  f" (strike {strike})", file=sys.stderr)
+            time.sleep(backoff)
+        if reduced_rps is not None:
+            print(f"  [Adaptive] Reduced to {reduced_rps:.1f} req/s", file=sys.stderr)
 
     def report_slow(self, response_time_ms: float):
         if self.mode == RateLimitMode.ADAPTIVE and response_time_ms > 2000:
-            self._current_rps = max(self._current_rps * 0.85, self.cfg.adaptive_min_rps)
+            with self._lock:
+                self._current_rps = max(self._current_rps * 0.85, self.cfg.adaptive_min_rps)
 
     def print_summary(self):
         if self._total_requests == 0:
@@ -222,12 +247,17 @@ def http_request(method, url, headers=None, session=None, allowed_statuses=None,
                 resp = requests.request(method, url, headers=headers, **kwargs)
             elapsed_ms = (time.time() - start) * 1000
 
+            # Allowed non-2xx (caller explicitly accepts, e.g. 403 for probes)
+            if allowed_statuses and resp.status_code in allowed_statuses:
+                return resp
+
             # 429 — rate limited, backoff and retry
             if resp.status_code == 429:
-                limiter.report_429()
                 last_err = f"HTTP 429 url={redact_url(url)}"
                 if attempt < MAX_RETRIES:
+                    limiter.report_429(sleep=True)
                     continue
+                limiter.report_429(sleep=False)
                 raise RuntimeError(
                     f"HTTP 429 Too Many Requests after {MAX_RETRIES} retries"
                 )
@@ -247,10 +277,6 @@ def http_request(method, url, headers=None, session=None, allowed_statuses=None,
                 limiter.report_success(elapsed_ms)
                 if elapsed_ms > 2000:
                     limiter.report_slow(elapsed_ms)
-                return resp
-
-            # Allowed non-2xx (caller explicitly accepts, e.g. 403 for probes)
-            if allowed_statuses and resp.status_code in allowed_statuses:
                 return resp
 
             # 401/403 — access denied, no retry
@@ -274,6 +300,10 @@ def http_request(method, url, headers=None, session=None, allowed_statuses=None,
             # Remaining 5xx
             last_err = f"HTTP {resp.status_code}"
 
+        except _NON_RETRYABLE_EXCEPTIONS as e:
+            raise RuntimeError(
+                f"Request failed ({e.__class__.__name__}): {format_request_exception(e)}"
+            ) from e
         except requests.RequestException as e:
             last_err = format_request_exception(e)
 

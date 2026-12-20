@@ -39,12 +39,17 @@ def extract_paragraphs_from_docx(content: bytes) -> list:
     )
 
 
+_ARTICLE_NUM_RE = re.compile(
+    r"^(第[一二三四五六七八九十百千万零\d]+条(?:之[一二三四五六七八九十百千万零\d]+)?)"
+)
+
+
 def is_article_line(line: str) -> bool:
-    return bool(re.match(r"^第[一二三四五六七八九十百千万零\d]+条", line.strip()))
+    return bool(_ARTICLE_NUM_RE.match(line.strip()))
 
 
 def extract_article_number(line: str) -> str:
-    m = re.match(r"(第[一二三四五六七八九十百千万零\d]+条)", line.strip())
+    m = _ARTICLE_NUM_RE.match(line.strip())
     return m.group(1) if m else line[:20]
 
 
@@ -68,21 +73,38 @@ def split_into_articles(paragraphs: list) -> list:
     return articles
 
 
-def match_article_query(query: str, article_number: str) -> bool:
-    from .chinese_numerals import int_to_chinese
+def _parse_article_key(text: str) -> tuple[int, int] | None:
+    """Parse an article number/query into (base_num, zhi_num); zhi_num=0 if none."""
+    from .chinese_numerals import chinese_to_int
 
+    s = text.strip()
+    if not s:
+        return None
+    m = re.fullmatch(
+        r"(?:第)?([一二三四五六七八九十百千万零]+|\d+)(?:条)?(?:之([一二三四五六七八九十百千万零]+|\d+))?",
+        s,
+    )
+    if not m:
+        return None
+    base_raw, zhi_raw = m.group(1), m.group(2)
+    base_num = int(base_raw) if base_raw.isdigit() else chinese_to_int(base_raw)
+    if base_num <= 0:
+        return None
+    zhi_num = 0
+    if zhi_raw:
+        zhi_num = int(zhi_raw) if zhi_raw.isdigit() else chinese_to_int(zhi_raw)
+    return (base_num, zhi_num)
+
+
+def match_article_query(query: str, article_number: str) -> bool:
     query = query.strip()
-    if query in article_number:
+    article_number = article_number.strip()
+    if not query or not article_number:
+        return False
+    if query == article_number:
         return True
-    m = re.match(r"^第(\d+)条$", query)
-    if m:
-        n = int(m.group(1))
-        return (
-            f"第{int_to_chinese(n)}条" == article_number or f"第{n}条" == article_number
-        )
-    if re.match(r"^\d+$", query):
-        n = int(query)
-        return f"第{int_to_chinese(n)}条" == article_number
-    if re.match(r"^[一二三四五六七八九十百千万零]+$", query):
-        return f"第{query}条" == article_number
+    q_key = _parse_article_key(query)
+    a_key = _parse_article_key(article_number)
+    if q_key is not None and a_key is not None:
+        return q_key == a_key
     return False

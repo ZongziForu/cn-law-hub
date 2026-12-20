@@ -61,6 +61,7 @@ from .ratelimit import (
 
 # Re-export text utilities + factory
 from .text_utils import (
+    clean_multiline_text,
     clean_text,
     create_crawler_headers,
     decode_filename_from_url,
@@ -69,6 +70,7 @@ from .text_utils import (
     format_request_exception,
     redact_url,
     sanitize_filename,
+    validate_source_url,
 )
 
 # ---------------------------------------------------------------------------

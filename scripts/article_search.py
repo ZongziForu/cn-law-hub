@@ -36,44 +36,106 @@ from common import (
     extract_paragraphs_from_docx,
     get_cache,
     http_request as _request,
+    init_limiter,
     split_into_articles,
 )
-from download import search_laws, get_download_url, sxx_to_str
+import download as _download_mod
+from download import _looks_like_html, get_download_url, search_laws, sxx_to_str
 
 _cache = get_cache("npc-law-db")
+
+_MAX_PAGE_SIZE = 100
+
+
+def _fetch_candidate_rows(
+    law_keyword: str,
+    needed: int,
+    search_range: int,
+    status_filter: list | None,
+) -> tuple[list[dict], int, str | None]:
+    """Fetch candidate laws across multiple pages when needed > _MAX_PAGE_SIZE."""
+    if needed <= _MAX_PAGE_SIZE:
+        search_data = search_laws(
+            law_keyword,
+            size=needed,
+            search_range=search_range,
+            search_type=2,
+            status_filter=status_filter,
+        )
+        if search_data.get("code") != 200:
+            return [], 0, str(search_data.get("msg"))
+        return search_data.get("rows", []), search_data.get("total", 0), None
+
+    rows: list[dict] = []
+    total_found = 0
+    page = 1
+    while len(rows) < needed:
+        search_data = search_laws(
+            law_keyword,
+            page=page,
+            size=_MAX_PAGE_SIZE,
+            search_range=search_range,
+            search_type=2,
+            status_filter=status_filter,
+        )
+        if search_data.get("code") != 200:
+            if page == 1:
+                return [], 0, str(search_data.get("msg"))
+            break
+        total_found = search_data.get("total", total_found)
+        page_rows = search_data.get("rows", [])
+        if not page_rows:
+            break
+        rows.extend(page_rows)
+        if len(rows) >= total_found or len(page_rows) < _MAX_PAGE_SIZE:
+            break
+        page += 1
+    return rows, total_found, None
 
 
 def search_articles(keyword: str, law_keyword: str = None,
                     search_range: int = 1, max_laws: int = 5,
                     offset: int = 0, resume: bool = False,
                     context: int = 0, status_filter: list = None,
-                    json_output: bool = False):
+                    json_output: bool = False, silent: bool = False):
     """Search for keyword across articles of multiple laws."""
     if law_keyword is None:
         law_keyword = keyword
 
-    print(f"Step 1/3: Searching for laws containing '{law_keyword}' "
-          f"({'title' if search_range == 1 else 'full text'})...",
-          file=sys.stderr)
+    if not silent:
+        print(f"Step 1/3: Searching for laws containing '{law_keyword}' "
+              f"({'title' if search_range == 1 else 'full text'})...",
+              file=sys.stderr)
 
     fetch_size = max(max_laws * 2, offset + max_laws + 5)
-    search_data = search_laws(law_keyword, size=fetch_size,
-                               search_range=search_range, search_type=2,
-                               status_filter=status_filter)
-
-    if search_data.get("code") != 200:
-        print(f"Search failed: {search_data.get('msg')}", file=sys.stderr)
+    all_rows, total_found, err_msg = _fetch_candidate_rows(
+        law_keyword, fetch_size, search_range, status_filter
+    )
+    if err_msg is not None:
+        if not silent:
+            print(f"Search failed: {err_msg}", file=sys.stderr)
         return []
 
-    all_rows = search_data.get("rows", [])
-    total_found = search_data.get("total", 0)
+    resume_key = _cache._key(
+        "article_search_seen",
+        keyword,
+        law_keyword,
+        str(search_range),
+        ",".join(str(s) for s in (status_filter or [])),
+    )
+    seen_bbbs: set[str] = set()
+    if resume:
+        cached_seen = _cache.get(resume_key, max_age=86400)
+        if isinstance(cached_seen, list):
+            seen_bbbs = set(cached_seen)
 
     if offset > 0:
         all_rows = all_rows[offset:]
-        print(f"  Found {total_found} laws, skipping first {offset}, "
-              f"processing laws {offset}-{offset + max_laws - 1}...",
-              file=sys.stderr)
-    else:
+        if not silent:
+            print(f"  Found {total_found} laws, skipping first {offset}, "
+                  f"processing laws {offset}-{offset + max_laws - 1}...",
+                  file=sys.stderr)
+    elif not silent:
         print(f"  Found {total_found} laws, processing laws 0-{max_laws - 1}...",
               file=sys.stderr)
 
@@ -90,32 +152,38 @@ def search_articles(keyword: str, law_keyword: str = None,
         title = re.sub(r"<[^>]+>", "", row.get("title", ""))
         status_code = row.get("sxx", 0)
 
-        if resume:
-            docx_key = _cache._key("docx", bbbs)
-            if _cache.get_file(docx_key) is not None:
-                skipped_resume += 1
-                skipped_offset += 1
-                continue
+        if resume and bbbs in seen_bbbs:
+            skipped_resume += 1
+            skipped_offset += 1
+            continue
 
-        print(f"Step 2/3: [{processed+1}/{max_laws}] {title[:50]}...",
-              end=" ", file=sys.stderr, flush=True)
+        if not silent:
+            print(f"Step 2/3: [{processed+1}/{max_laws}] {title[:50]}...",
+                  end=" ", file=sys.stderr, flush=True)
 
         docx_key = _cache._key("docx", bbbs)
         docx_bytes = _cache.get_file(docx_key)
+        fetched_fresh = False
 
         if docx_bytes is None:
             try:
                 url = get_download_url(bbbs, "docx")
                 resp = _request("GET", url)
+                ct = resp.headers.get("Content-Type", "")
+                if _looks_like_html(resp.content, ct):
+                    raise RuntimeError("Server returned HTML instead of DOCX")
                 docx_bytes = resp.content
-                _cache.set_file(docx_key, docx_bytes)
+                fetched_fresh = True
             except Exception as e:
-                print(f"SKIP (download: {e})", file=sys.stderr)
+                if not silent:
+                    print(f"SKIP (download: {e})", file=sys.stderr)
                 skipped_offset += 1
                 continue
 
         try:
             paragraphs = extract_paragraphs_from_docx(docx_bytes)
+            if fetched_fresh:
+                _cache.set_file(docx_key, docx_bytes)
             articles = split_into_articles(paragraphs)
 
             matched_indices = set()
@@ -144,27 +212,38 @@ def search_articles(keyword: str, law_keyword: str = None,
                     "matched_articles": len([m for m in law_matches if m["is_match"]]),
                     "articles": law_matches,
                 })
-                print(f"FOUND {len([m for m in law_matches if m['is_match']])} matches",
-                      file=sys.stderr)
-            else:
+                if not silent:
+                    print(f"FOUND {len([m for m in law_matches if m['is_match']])} matches",
+                          file=sys.stderr)
+            elif not silent:
                 print("no match", file=sys.stderr)
 
             processed += 1
+            if bbbs:
+                seen_bbbs.add(bbbs)
 
         except Exception as e:
-            print(f"SKIP (parse: {e})", file=sys.stderr)
+            if not silent:
+                print(f"SKIP (parse: {e})", file=sys.stderr)
             skipped_offset += 1
+
+    if seen_bbbs:
+        _cache.set(resume_key, sorted(seen_bbbs))
 
     next_offset = skipped_offset + processed
     has_more = next_offset < total_found
 
-    print(f"\nStep 3/3: Done. {len(all_matches)} laws with matches. "
-          f"Processed: {processed}, Total available: {total_found}",
-          file=sys.stderr)
-
-    if resume and skipped_resume > 0:
-        print(f"  Resume: skipped {skipped_resume} already-cached laws",
+    if not silent:
+        print(f"\nStep 3/3: Done. {len(all_matches)} laws with matches. "
+              f"Processed: {processed}, Total available: {total_found}",
               file=sys.stderr)
+
+        if resume and skipped_resume > 0:
+            print(f"  Resume: skipped {skipped_resume} already-processed laws",
+                  file=sys.stderr)
+
+    if silent:
+        return all_matches
 
     if json_output:
         output = {
@@ -184,10 +263,17 @@ def search_articles(keyword: str, law_keyword: str = None,
         if has_more:
             print(f"\n{'─' * 70}")
             print(f"已处理: {next_offset}/{total_found} 部法规")
-            print(f"继续检索: python article_search.py '{keyword}' ", end="")
+            cmd_parts = [f"python article_search.py '{keyword}'"]
+            if law_keyword != keyword:
+                cmd_parts.append(f"--law '{law_keyword}'")
             if search_range == 2:
-                print("--range content ", end="")
-            print(f"--max-laws {max_laws} --offset {next_offset}")
+                cmd_parts.append("--range content")
+            if status_filter:
+                cmd_parts.append(f"--status {','.join(str(s) for s in status_filter)}")
+            if context:
+                cmd_parts.append(f"--context {context}")
+            cmd_parts.append(f"--max-laws {max_laws} --offset {next_offset}")
+            print(f"继续检索: {' '.join(cmd_parts)}")
             if max_laws < 10:
                 print(f"或扩大批次: --max-laws 10 --offset {offset}")
 
@@ -243,18 +329,33 @@ def main():
     parser.add_argument("--context", type=int, default=0,
                         help="Number of surrounding articles to include (default: 0)")
     parser.add_argument("--status", help="Filter by status: 1=已废止,2=已修改,3=现行有效,4=尚未生效")
+    parser.add_argument("--rate-limit", choices=["auto", "off", "fixed", "adaptive"], default="auto",
+                        help="Rate limiting mode (default: auto)")
     parser.add_argument("--json", action="store_true", help="Output JSON instead of text")
     parser.add_argument("--no-cache", action="store_true", help="Disable cache")
 
     args = parser.parse_args()
 
+    if args.max_laws <= 0:
+        parser.error("--max-laws must be a positive integer")
+    if args.offset < 0:
+        parser.error("--offset must be non-negative")
+    if args.context < 0:
+        parser.error("--context must be non-negative")
+
+    limiter, forced = init_limiter(args.rate_limit)
+    limiter.init_for_task(max(1, args.max_laws * 2 + 1), forced_mode=forced)
+
     if args.no_cache:
-        global _cache
-        _cache = _CacheManager(enabled=False, namespace="npc-law-db")
+        _cache.enabled = False
+        _download_mod._cache.enabled = False
 
     status_filter = None
     if args.status:
-        status_filter = [int(s.strip()) for s in args.status.split(",")]
+        try:
+            status_filter = [int(s.strip()) for s in args.status.split(",") if s.strip()]
+        except ValueError:
+            parser.error(f"Invalid --status value: '{args.status}'")
 
     search_range = 2 if args.range == "content" else 1
 

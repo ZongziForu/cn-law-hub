@@ -7,7 +7,10 @@ import re
 # backward-compatible alias.
 _verify_env = os.getenv("CN_LAW_VERIFY_SSL") or os.getenv("NPC_LAW_VERIFY_SSL")
 VERIFY_SSL = _verify_env != "0" if _verify_env is not None else True
-NO_CACHE = os.getenv("NPC_LAW_NO_CACHE", "0") == "1"
+NO_CACHE = (
+    os.getenv("CN_LAW_NO_CACHE", "0") == "1"
+    or os.getenv("NPC_LAW_NO_CACHE", "0") == "1"
+)
 MAX_RETRIES = 4
 
 DEFAULT_USER_AGENT = (

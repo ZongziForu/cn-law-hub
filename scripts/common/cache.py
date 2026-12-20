@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -15,15 +17,65 @@ CLEANUP_INTERVAL = 604800   # cleanup throttle: 7 days
 CLEANUP_MARKER = ".last_cleanup"
 
 
+def _resolve_cache_dir(namespace: str) -> Path:
+    """Resolve cache directory without crashing when HOME/USERPROFILE is unset."""
+    override = os.getenv("CN_LAW_CACHE_DIR")
+    if override:
+        return Path(override) / namespace
+    try:
+        return Path.home() / ".cache" / namespace
+    except RuntimeError:
+        return Path(tempfile.gettempdir()) / "cn-law-hub-cache" / namespace
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write bytes via a sibling temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 class CacheManager:
     """File-based cache with TTL support."""
 
     def __init__(self, enabled: bool = True, namespace: str = "npc-law-db"):
         self.enabled = enabled and not NO_CACHE
-        self.dir = Path.home() / ".cache" / namespace
-        if self.enabled:
-            self.dir.mkdir(parents=True, exist_ok=True)
-            self._cleanup_if_due()
+        self.namespace = namespace
+        self._dir: Path | None = None
+        self._initialized = False
+        self._lock = threading.RLock()
+
+    @property
+    def dir(self) -> Path:
+        if self._dir is None:
+            self._dir = _resolve_cache_dir(self.namespace)
+        return self._dir
+
+    @dir.setter
+    def dir(self, value: Path) -> None:
+        self._dir = Path(value)
+
+    def _ensure_ready(self) -> None:
+        if self._initialized or not self.enabled:
+            return
+        with self._lock:
+            if self._initialized or not self.enabled:
+                return
+            try:
+                self.dir.mkdir(parents=True, exist_ok=True)
+                self._cleanup_if_due()
+            except OSError:
+                pass
+            self._initialized = True
 
     def _key(self, *parts: str) -> str:
         raw = "|".join(parts)
@@ -35,11 +87,14 @@ class CacheManager:
     def get(self, key: str, max_age: float = 3600):
         if not self.enabled:
             return None
+        self._ensure_ready()
         path = self._path(key)
         if not path.exists():
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return None
             if time.time() - data.get("_cached_at", 0) > max_age:
                 return None
             return data.get("payload")
@@ -49,23 +104,28 @@ class CacheManager:
     def set(self, key: str, payload: dict) -> None:
         if not self.enabled:
             return
+        self._ensure_ready()
         try:
-            self._path(key).write_text(
-                json.dumps({"_cached_at": time.time(), "payload": payload}, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            raw = json.dumps(
+                {"_cached_at": time.time(), "payload": payload}, ensure_ascii=False
+            ).encode("utf-8")
+            with self._lock:
+                _atomic_write_bytes(self._path(key), raw)
         except Exception:
             pass
 
     def get_file(self, key: str, max_age: float = 604800) -> bytes | None:
         if not self.enabled:
             return None
+        self._ensure_ready()
         path = self._path(key, ".bin")
         meta_path = self._path(key, ".meta")
         if not path.exists() or not meta_path.exists():
             return None
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                return None
             if time.time() - meta.get("cached_at", 0) > max_age:
                 return None
             return path.read_bytes()
@@ -75,11 +135,12 @@ class CacheManager:
     def set_file(self, key: str, data: bytes) -> None:
         if not self.enabled:
             return
+        self._ensure_ready()
         try:
-            self._path(key, ".bin").write_bytes(data)
-            self._path(key, ".meta").write_text(
-                json.dumps({"cached_at": time.time()}), encoding="utf-8"
-            )
+            meta_bytes = json.dumps({"cached_at": time.time()}).encode("utf-8")
+            with self._lock:
+                _atomic_write_bytes(self._path(key, ".bin"), data)
+                _atomic_write_bytes(self._path(key, ".meta"), meta_bytes)
         except Exception:
             pass
 
@@ -92,9 +153,15 @@ class CacheManager:
     def stats(self) -> dict:
         if not self.dir.exists():
             return {"entries": 0, "size_kb": 0}
-        entries = [f for f in self.dir.iterdir() if f.name != CLEANUP_MARKER]
-        total_size = sum(f.stat().st_size for f in entries if f.is_file())
-        return {"entries": len(entries) // 2, "size_kb": round(total_size / 1024, 1)}
+        files = [f for f in self.dir.iterdir() if f.is_file() and f.name != CLEANUP_MARKER]
+        total_size = sum(f.stat().st_size for f in files)
+        json_count = sum(1 for f in files if f.suffix == ".json")
+        bin_stems = {f.stem for f in files if f.suffix in (".bin", ".meta")}
+        other_count = sum(1 for f in files if f.suffix not in (".json", ".bin", ".meta"))
+        return {
+            "entries": json_count + len(bin_stems) + other_count,
+            "size_kb": round(total_size / 1024, 1),
+        }
 
     # ---- Cache cleanup ----
 
@@ -190,7 +257,7 @@ class CacheManager:
 
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            ts = data.get("_cached_at")
+            ts = data.get("_cached_at") if isinstance(data, dict) else None
             if isinstance(ts, (int, float)) and ts > 0:
                 if ts > now:
                     return 0  # future timestamp, keep
@@ -261,7 +328,7 @@ class CacheManager:
         if has_meta:
             try:
                 data = json.loads(meta_path.read_text(encoding="utf-8"))
-                ts = data.get("cached_at")
+                ts = data.get("cached_at") if isinstance(data, dict) else None
             except (json.JSONDecodeError, ValueError, OSError):
                 pass
 
