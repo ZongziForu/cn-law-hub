@@ -19,7 +19,11 @@ in 2.0 — do not install `mcp<2.0.0` for this server.
 ## Server
 
 ```bash
+# macOS / Linux
 python3 scripts/mcp_server.py    # stdio transport; waits for an MCP client
+
+# Windows (standard Python or virtualenv)
+python scripts/mcp_server.py
 ```
 
 It registers 5 tools:
@@ -33,7 +37,7 @@ It registers 5 tools:
 | `article_search(keyword, law_keyword?, max_laws?, context?)` | 跨多部法律检索法条关键词 |
 
 `search_laws` 的 `category` 对 `gov_rules`（部门规章 / 地方政府规章）和
-`treaty`（全部 / 双边 / 多边）为必填；其余源可选。
+`treaty`（全部 / 双边 / 多边）为必填；对 `gov_policy` / `party` / `mod` / `tax` / `mee` / `court` 为可选（非法分类值将返回错误而非静默回退）。`size` 上限为 200，`article_search` 的 `max_laws` 上限为 50、`context` 上限为 5。
 
 ## Claude Code
 
@@ -49,6 +53,8 @@ Repo root already ships `.mcp.json`, auto-discovered when the project opens:
   }
 }
 ```
+
+> **Windows / 非仓库根目录提示**：标准 Windows 环境常不含 `python3`（或被微软商店占位拦截），建议在个人 MCP 配置中改用 `"command": "python"`（或虚拟环境 `python.exe` 绝对路径），并将 `"args"` 改为 `["<绝对路径>/scripts/mcp_server.py"]`。
 
 Verify with `/mcp` — you should see the `cn-law-hub` server and its 5 tools.
 

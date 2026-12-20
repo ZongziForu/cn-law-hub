@@ -55,12 +55,15 @@
         "currentNum": 10,
         "listVO": [
           {
-            "piclinksurl": "https://www.gov.cn/...",
+            "url": "https://www.gov.cn/zhengce/zhengceku/...",
+            "piclinksurl": "",
             "code": "",
             "pcode": "国办发〔2022〕35号",
-            "source": "国务院办公厅",
+            "puborg": "国务院办公厅",
+            "source": "",
             "title": "国务院办公厅关于复制推广<em>营商</em><em>环境</em>创新试点改革举措的通知",
-            "pubtime": "1667206500000",
+            "pubtimeStr": "2022.10.31",
+            "pubtime": 1667206500000,
             "summary": "...",
             "content": "..."
           }

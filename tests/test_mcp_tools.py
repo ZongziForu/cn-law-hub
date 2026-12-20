@@ -9,6 +9,7 @@ from unittest import mock
 
 import pytest
 
+pytest.importorskip("mcp.server.mcpserver", reason="optional mcp>=2.0.0 not installed")
 import mcp_server
 
 
@@ -220,19 +221,23 @@ class TestPreviewLaw:
 
 class TestArticleSearch:
     def test_swallows_stdout(self):
-        def fake(keyword, law_keyword=None, max_laws=5, context=0):
-            print("STDOUT_POLLUTION_MARKER")
+        def fake(keyword, law_keyword=None, max_laws=5, context=0, silent=False):
+            if not silent:
+                print("STDOUT_POLLUTION_MARKER")
             return [{"title": "L", "articles": []}]
 
         with mock.patch.object(
             mcp_server.article_search_mod, "search_articles", side_effect=fake
         ) as sa:
             captured = io.StringIO()
-            with mcp_server.contextlib.redirect_stdout(captured):
+            import contextlib
+            with contextlib.redirect_stdout(captured):
                 result = mcp_server.article_search("违约金")
+            sa.assert_called_once_with(
+                "违约金", law_keyword=None, max_laws=5, context=0, silent=True
+            )
             assert result["count"] == 1
             assert result["laws"][0]["title"] == "L"
-            # progress + result output must be captured, not leaked to real stdout
             assert "STDOUT_POLLUTION_MARKER" not in captured.getvalue()
 
     def test_exception_returned_as_error(self):
@@ -242,3 +247,22 @@ class TestArticleSearch:
             result = mcp_server.article_search("违约金")
         assert result["count"] == 0
         assert "error" in result
+
+    def test_bounds_and_docstring_sanity(self):
+        assert "error" in mcp_server.search_laws("npc", keyword="x", size=9999)
+        assert "error" in mcp_server.search_laws("gov_rules", keyword="x", category="非法分类")
+        assert "error" in mcp_server.article_search("x", max_laws=999)
+        assert "error" in mcp_server.query_article("id1", query="第一条", grep="词")
+        assert "{SOURCE_ENUM}" not in (mcp_server.get_law_detail.__doc__ or "")
+        assert "国家税务总局" in (mcp_server.search_laws.__doc__ or "")
+
+    def test_ssrf_rejected_in_get_law_detail(self):
+        result = mcp_server.get_law_detail("moj", "http://127.0.0.1:8080/secret")
+        assert "error" in result
+
+    def test_npc_non_200_returns_error(self):
+        with mock.patch.object(
+            mcp_server.download, "search_laws", return_value={"code": 500, "msg": "fail"}
+        ):
+            result = mcp_server.search_laws("npc", keyword="x")
+        assert "error" in result and "fail" in result["error"]

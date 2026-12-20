@@ -239,28 +239,100 @@ class TestHttpRequestSession(unittest.TestCase):
 class TestVerifySSLDefault(unittest.TestCase):
     def test_verify_ssl_defaults_true(self):
         """VERIFY_SSL should default to True (secure by default)."""
-        self.assertTrue(VERIFY_SSL)
+        import importlib
+        from common import constants
+
+        with mock.patch.dict("os.environ", {}, clear=True):
+            importlib.reload(constants)
+            self.assertTrue(constants.VERIFY_SSL)
+        importlib.reload(constants)
 
     def test_verify_ssl_respects_env(self):
         """Explicit CN_LAW_VERIFY_SSL=0 should disable verification."""
+        import importlib
+        from common import constants
+
         with mock.patch.dict("os.environ", {"CN_LAW_VERIFY_SSL": "0"}, clear=True):
-            # Re-import to get fresh value
-            import importlib
-            from scripts.common import constants
             importlib.reload(constants)
             self.assertFalse(constants.VERIFY_SSL)
-            # Restore
-            importlib.reload(constants)
+        importlib.reload(constants)
+        self.assertTrue(constants.VERIFY_SSL)
 
     def test_npc_verify_ssl_backward_compat(self):
         """NPC_LAW_VERIFY_SSL should still work as fallback."""
+        import importlib
+        from common import constants
+
         with mock.patch.dict("os.environ", {"NPC_LAW_VERIFY_SSL": "0"}, clear=True):
-            import importlib
-            from scripts.common import constants
             importlib.reload(constants)
             self.assertFalse(constants.VERIFY_SSL)
-            # Restore
-            importlib.reload(constants)
+        importlib.reload(constants)
+        self.assertTrue(constants.VERIFY_SSL)
+
+
+class TestSecurityAndParsingFixes(unittest.TestCase):
+    def test_validate_source_url_ssrf_blocked(self):
+        from common import validate_source_url
+
+        self.assertEqual(
+            validate_source_url("https://www.gov.cn/a.htm", ("gov.cn",)),
+            "https://www.gov.cn/a.htm",
+        )
+        for bad in (
+            "http://127.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://localhost:8080/x",
+            "file:///etc/passwd",
+            "https://evil.com/gov.cn",
+            "https://notgov.cn/x",
+        ):
+            with self.assertRaises(ValueError):
+                validate_source_url(bad, ("gov.cn",))
+
+    def test_chinese_numerals_1010_and_wan(self):
+        from common import chinese_to_int, int_to_chinese
+
+        self.assertEqual(int_to_chinese(1010), "一千零一十")
+        self.assertEqual(int_to_chinese(1015), "一千零一十五")
+        self.assertEqual(int_to_chinese(1019), "一千零一十九")
+        self.assertEqual(chinese_to_int("一千零一十"), 1010)
+        self.assertEqual(chinese_to_int("二十万"), 200000)
+
+    def test_match_article_query_no_false_positives(self):
+        from common import extract_article_number, match_article_query
+
+        self.assertFalse(match_article_query("38", "第138条"))
+        self.assertFalse(match_article_query("1", "第10条"))
+        self.assertFalse(match_article_query("一", "第十一条"))
+        self.assertFalse(match_article_query("十", "第三十八条"))
+        self.assertTrue(match_article_query("1010", "第一千零一十条"))
+        self.assertTrue(match_article_query("第1010条", "第一千零一十条"))
+        self.assertEqual(
+            extract_article_number("第一百三十三条之一　在道路上驾驶机动车"),
+            "第一百三十三条之一",
+        )
+        self.assertTrue(match_article_query("第133条之一", "第一百三十三条之一"))
+        self.assertFalse(match_article_query("第133条", "第一百三十三条之一"))
+
+    def test_clean_multiline_text_and_sanitize_filename(self):
+        from common import clean_multiline_text, redact_url, sanitize_filename
+
+        self.assertEqual(clean_multiline_text("第一条　内容\n\n  第二条  内容  "), "第一条 内容\n第二条 内容")
+        self.assertEqual(sanitize_filename("CON.txt"), "_CON.txt")
+        self.assertLessEqual(len(sanitize_filename("a" * 300 + ".pdf")), 120)
+        self.assertEqual(
+            redact_url("https://user:pass@example.com/a?token=1"),
+            "https://example.com/a",
+        )
+
+    def test_http_request_does_not_retry_invalid_url(self):
+        import requests as req_mod
+
+        init_limiter("off")
+        with mock.patch("requests.request", side_effect=req_mod.exceptions.InvalidURL("bad")) as m:
+            with self.assertRaises(RuntimeError):
+                http_request("GET", "http://bad")
+            self.assertEqual(m.call_count, 1)
 
 
 if __name__ == "__main__":

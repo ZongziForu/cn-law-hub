@@ -7,7 +7,7 @@ access path — the skill (SKILL.md) and the CLI scripts remain the primary way
 to use the project; this module only reuses their internal functions.
 
 Setup:
-  pip install mcp
+  pip install "mcp>=2.0.0"
   python scripts/mcp_server.py        # stdio transport, waits for MCP client
 
 Tools:
@@ -18,9 +18,8 @@ Tools:
   article_search   — search a keyword across articles of multiple laws
 """
 
-import contextlib
-import io
 import sys
+import threading
 from pathlib import Path
 
 # Ensure `scripts/` is importable so `from common import ...` resolves.
@@ -43,6 +42,7 @@ import tax_law_crawler  # noqa: E402
 import treaty_crawler  # noqa: E402
 
 from common import (  # noqa: E402
+    init_limiter,
     is_article_line,
     match_article_query,
     split_into_articles,
@@ -51,13 +51,16 @@ from common import (  # noqa: E402
 mcp = MCPServer(
     name="cn-law-hub",
     title="cn-law-hub 法律数据检索",
-    version="2.0",
+    version="2.0.2",
     description="检索 10 个官方数据源的中国法律法规 / 政策 / 条约",
 )
 
 SOURCE_ENUM = "npc / gov_policy / moj / party / mod / tax / mee / court / gov_rules / treaty"
 GOV_RULES_CATEGORIES = ["部门规章", "地方政府规章"]
 TREATY_COLLECTIONS = ["全部", "双边", "多边"]
+MAX_SEARCH_SIZE = 200
+MAX_ARTICLE_SEARCH_LAWS = 50
+MAX_ARTICLE_CONTEXT = 5
 
 
 # ---------------------------------------------------------------------------
@@ -67,12 +70,16 @@ TREATY_COLLECTIONS = ["全部", "双边", "多边"]
 
 def _search_npc(keyword: str, category: str, size: int) -> list:
     data = download.search_laws(keyword, size=size)
-    if data.get("code") != 200:
-        return []
+    if not isinstance(data, dict) or data.get("code") != 200:
+        msg = data.get("msg", "unknown error") if isinstance(data, dict) else "invalid response"
+        raise RuntimeError(f"NPC search API error: {msg}")
     return data.get("rows", [])
 
 
 def _search_gov_policy(keyword: str, category: str, size: int) -> list:
+    if category:
+        cat_key = gov_policy_library.CATEGORY_MAP.get(category, category)
+        return gov_policy_library.search_collect(keyword, category=cat_key, max_items=size)
     return gov_policy_library.search_collect(keyword, max_items=size)
 
 
@@ -102,21 +109,31 @@ def _search_tax(keyword: str, category: str, size: int) -> list:
 
 
 _athena_auth = None
+_athena_auth_lock = threading.Lock()
 
 
-def _get_athena_auth():
-    """Lazily build + discover the gov.cn AthenaAuth (cached per process)."""
+def _get_athena_auth(force_refresh: bool = False):
+    """Lazily build + discover the gov.cn AthenaAuth (cached per process, thread-safe)."""
     global _athena_auth
-    if _athena_auth is None:
-        auth = gov_rules_crawler.AthenaAuth()
-        auth.discover()
-        _athena_auth = auth
-    return _athena_auth
+    with _athena_auth_lock:
+        if _athena_auth is None or force_refresh:
+            auth = gov_rules_crawler.AthenaAuth()
+            auth.discover()
+            _athena_auth = auth
+        return _athena_auth
 
 
 def _search_gov_rules(keyword: str, category: str, size: int) -> list:
     auth = _get_athena_auth()
-    return gov_rules_crawler.search_category(auth, category, keyword=keyword, max_items=size)
+    try:
+        return gov_rules_crawler.search_category(auth, category, keyword=keyword, max_items=size)
+    except RuntimeError as e:
+        if "HTTP 401" in str(e) or "HTTP 403" in str(e):
+            auth = _get_athena_auth(force_refresh=True)
+            return gov_rules_crawler.search_category(
+                auth, category, keyword=keyword, max_items=size
+            )
+        raise
 
 
 def _search_treaty(keyword: str, category: str, size: int) -> list:
@@ -142,16 +159,30 @@ _REQUIRED_CATEGORY = {
     "treaty": TREATY_COLLECTIONS,
 }
 
+def _strip_raw_html(detail):
+    """Remove bulky raw HTML fields before returning detail dicts to MCP clients."""
+    if not isinstance(detail, dict):
+        return detail
+    return {k: v for k, v in detail.items() if k not in ("full_html", "html")}
+
+
+def _detail_npc(bbbs_id: str) -> dict:
+    data = download.fetch_detail(bbbs_id)
+    if not data:
+        raise RuntimeError(f"Failed to fetch NPC detail for bbbs_id='{bbbs_id}'")
+    return data
+
+
 _DETAIL_ROUTER = {
-    "npc": lambda url: download.fetch_detail(url),
+    "npc": _detail_npc,
     "gov_policy": lambda url: gov_policy_library.fetch_detail_page(url),
-    "moj": lambda url: moj_law_crawler.fetch_detail(url),
-    "party": lambda url: party_law_crawler.fetch_detail(url),
+    "moj": lambda url: _strip_raw_html(moj_law_crawler.fetch_detail(url)),
+    "party": lambda url: _strip_raw_html(party_law_crawler.fetch_detail(url)),
     "mod": lambda url: mod_law_crawler.fetch_detail(url),
     "tax": lambda url: tax_law_crawler.fetch_detail(url),
     "mee": lambda url: mee_law_crawler.fetch_detail(url),
     "court": lambda url: court_law_crawler.fetch_detail(url),
-    "gov_rules": lambda url: gov_rules_crawler.parse_detail_page(url),
+    "gov_rules": lambda url: _strip_raw_html(gov_rules_crawler.parse_detail_page(url)),
     "treaty": lambda url: treaty_crawler.parse_detail(url),
 }
 
@@ -176,13 +207,14 @@ def search_laws(source: str, keyword: str = "", category: str = "", size: int = 
 
     Args:
         source: Data source. One of:
-            npc 国家法律法规库 · gov_policy 政策文件库 · moj 司法部 · party 党内法规 ·
-            mod 国防部 · tax 财政部 · mee 生态环境部 · court 人民法院 · gov_rules 行政法规 ·
-            treaty 条约。
+            npc 国家法律法规数据库 · gov_policy 国务院政策文件库 · moj 司法部行政法规库 ·
+            party 党内法规库 · mod 国防部法规文库 · tax 国家税务总局税务法规库 ·
+            mee 生态环境部法规规章 · court 最高人民法院发布栏目 ·
+            gov_rules 国家规章库（部门规章/地方政府规章） · treaty 外交条约库。
         keyword: Search keyword.
         category: Category filter. REQUIRED for `gov_rules` (部门规章 / 地方政府规章)
-            and `treaty` (全部 / 双边 / 多边); optional for party/mod/tax/mee/court.
-        size: Max results to return (default 20).
+            and `treaty` (全部 / 双边 / 多边); optional for gov_policy/party/mod/tax/mee/court.
+        size: Max results to return (1-200, default 20).
 
     Returns:
         {"source", "records", "count"} — each record tagged with its source.
@@ -194,13 +226,28 @@ def search_laws(source: str, keyword: str = "", category: str = "", size: int = 
             "count": 0,
             "error": f"Unknown source '{source}'. Expected one of: {SOURCE_ENUM}",
         }
-    if source in _REQUIRED_CATEGORY and not category:
+    if size <= 0 or size > MAX_SEARCH_SIZE:
         return {
             "source": source,
             "records": [],
             "count": 0,
-            "error": f"source='{source}' requires a 'category'. Options: {_REQUIRED_CATEGORY[source]}",
+            "error": f"Invalid size={size}. Must be between 1 and {MAX_SEARCH_SIZE}.",
         }
+    if source in _REQUIRED_CATEGORY:
+        if not category:
+            return {
+                "source": source,
+                "records": [],
+                "count": 0,
+                "error": f"source='{source}' requires a 'category'. Options: {_REQUIRED_CATEGORY[source]}",
+            }
+        if category not in _REQUIRED_CATEGORY[source]:
+            return {
+                "source": source,
+                "records": [],
+                "count": 0,
+                "error": f"Invalid category='{category}' for source='{source}'. Options: {_REQUIRED_CATEGORY[source]}",
+            }
     try:
         records = _SEARCH_ROUTER[source](keyword, category, size)
     except Exception as e:  # surface errors instead of crashing the server
@@ -214,8 +261,8 @@ def get_law_detail(source: str, url: str) -> dict:
     """Fetch the detail page of a record (metadata / full text) by its URL (or npc bbbs id).
 
     Args:
-        source: One of {SOURCE_ENUM}.
-        url: The record's detail URL — or, for source 'npc', the bbbs id.
+        source: One of: npc / gov_policy / moj / party / mod / tax / mee / court / gov_rules / treaty.
+        url: The record's official detail URL — or, for source 'npc', the bbbs id.
     """
     if source not in _DETAIL_ROUTER:
         return {"source": source, "error": f"Unknown source '{source}'. Expected one of: {SOURCE_ENUM}"}
@@ -227,7 +274,7 @@ def get_law_detail(source: str, url: str) -> dict:
 
 
 @mcp.tool()
-def query_article(bbbs_id: str, query: str = None, grep: str = None) -> dict:
+def query_article(bbbs_id: str, query: str | None = None, grep: str | None = None) -> dict:
     """Query specific articles of a law from the NPC national database (flk.npc.gov.cn).
 
     Provide either `query` (an article number, e.g. "第三十八条" / "第38条") or
@@ -239,6 +286,8 @@ def query_article(bbbs_id: str, query: str = None, grep: str = None) -> dict:
     """
     if not query and not grep:
         return {"error": "Provide either 'query' (article number, e.g. 第三十八条) or 'grep' (keyword)"}
+    if query and grep:
+        return {"error": "Provide only one of 'query' or 'grep', not both"}
     try:
         paragraphs, info = download._download_docx_text(bbbs_id)
         articles = split_into_articles(paragraphs)
@@ -267,7 +316,7 @@ def preview_law(bbbs_id: str) -> dict:
     and the first 20 articles.  `bbbs_id` comes from search_laws(source='npc')."""
     try:
         raw = download.fetch_detail(bbbs_id)
-        content_tree = (raw or {}).get("data", {}).get("content", {})
+        content_tree = ((raw or {}).get("data") or {}).get("content") or {}
         detected = download._detect_numbering_patterns(content_tree)
         paragraphs, info = download._download_docx_text(bbbs_id)
         articles = split_into_articles(paragraphs)
@@ -300,29 +349,52 @@ def preview_law(bbbs_id: str) -> dict:
 
 
 @mcp.tool()
-def article_search(keyword: str, law_keyword: str = None, max_laws: int = 5, context: int = 0) -> dict:
+def article_search(
+    keyword: str,
+    law_keyword: str | None = None,
+    max_laws: int = 5,
+    context: int = 0,
+) -> dict:
     """Search a keyword across articles of multiple laws from the NPC database.
 
     Args:
         keyword: The article-text keyword to find.
         law_keyword: Narrow the law titles/full-text search (defaults to keyword).
-        max_laws: How many laws to scan (default 5).
-        context: Include N surrounding articles around each match (default 0).
+        max_laws: How many laws to scan (1-50, default 5).
+        context: Include N surrounding articles around each match (0-5, default 0).
 
     Returns:
         {"keyword", "count", "laws": [{title, bbbs, status_str, total_articles,
          matched_articles, articles: [{article_num, text, is_match}]}]}
     """
-    buf = io.StringIO()
+    if max_laws <= 0 or max_laws > MAX_ARTICLE_SEARCH_LAWS:
+        return {
+            "keyword": keyword,
+            "count": 0,
+            "laws": [],
+            "error": f"Invalid max_laws={max_laws}. Must be between 1 and {MAX_ARTICLE_SEARCH_LAWS}.",
+        }
+    if context < 0 or context > MAX_ARTICLE_CONTEXT:
+        return {
+            "keyword": keyword,
+            "count": 0,
+            "laws": [],
+            "error": f"Invalid context={context}. Must be between 0 and {MAX_ARTICLE_CONTEXT}.",
+        }
     try:
-        with contextlib.redirect_stdout(buf):
-            matches = article_search_mod.search_articles(
-                keyword, law_keyword=law_keyword, max_laws=max_laws, context=context
-            )
+        matches = article_search_mod.search_articles(
+            keyword,
+            law_keyword=law_keyword,
+            max_laws=max_laws,
+            context=context,
+            silent=True,
+        )
     except Exception as e:
         return {"keyword": keyword, "count": 0, "laws": [], "error": f"{type(e).__name__}: {e}"}
     return {"keyword": keyword, "count": len(matches), "laws": matches}
 
 
 if __name__ == "__main__":
+    limiter, forced = init_limiter("fixed")
+    limiter.init_for_task(estimated_requests=50, forced_mode=forced)
     mcp.run()

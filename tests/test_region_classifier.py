@@ -47,6 +47,27 @@ class TestClassifyByAuthority(unittest.TestCase):
         self.assertIsNone(r["province"])
         self.assertEqual(r["level"], "unknown")
 
+    def test_provincial_government_and_short_standing_committee(self):
+        r1 = rc.classify_by_authority("广东省人民政府")
+        self.assertEqual(r1["level"], "provincial")
+        self.assertEqual(r1["province"], "广东省")
+        r2 = rc.classify_by_authority("广东省人大常委会")
+        self.assertEqual(r2["level"], "provincial")
+        self.assertEqual(r2["province"], "广东省")
+        r3 = rc.classify_by_authority("广州市人民政府")
+        self.assertEqual(r3["level"], "city")
+        self.assertEqual(r3["province"], "广东省")
+        self.assertEqual(r3["city"], "广州市")
+
+    def test_local_national_keyword_and_municipality_district(self):
+        r1 = rc.classify_by_authority("国家税务总局北京市税务局")
+        self.assertEqual(r1["level"], "city")
+        self.assertEqual(r1["province"], "北京市")
+        r2 = rc.classify_by_authority("上海市浦东新区人民代表大会常务委员会")
+        self.assertEqual(r2["level"], "city")
+        self.assertEqual(r2["province"], "上海市")
+        self.assertEqual(r2["city"], "浦东新区")
+
 
 class TestClassifySearchResults(unittest.TestCase):
     def test_batch(self):

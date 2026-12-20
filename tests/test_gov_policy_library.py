@@ -246,7 +246,7 @@ class TestDetailPage:
     def test_detail_cache_hit(self):
         with mock.patch("gov_policy_library.http_request") as mock_http:
             mock_resp = mock.MagicMock()
-            mock_resp.text = "<html></html>"
+            mock_resp.text = "<html><body><h1>政策标题</h1><div class='content'>正文</div></body></html>"
             mock_resp.encoding = "utf-8"
             mock_http.return_value = mock_resp
 
@@ -256,6 +256,55 @@ class TestDetailPage:
             fetch_detail_page("https://www.gov.cn/test.htm")
             # Should only have requested once
             assert mock_http.call_count == 1
+
+    def test_empty_detail_not_cached(self):
+        with mock.patch("gov_policy_library.http_request") as mock_http:
+            mock_resp = mock.MagicMock()
+            mock_resp.text = "<html></html>"
+            mock_resp.encoding = "utf-8"
+            mock_http.return_value = mock_resp
+
+            fetch_detail_page("https://www.gov.cn/empty.htm")
+            fetch_detail_page("https://www.gov.cn/empty.htm")
+            assert mock_http.call_count == 2
+
+    def test_live_api_fields_url_puborg_pubtime(self):
+        live_like = {
+            "code": 200,
+            "searchVO": {
+                "totalCount": 0,
+                "catMap": {
+                    "gongwen": {
+                        "totalCount": 1,
+                        "listVO": [
+                            {
+                                "title": "测试政策",
+                                "url": "https://www.gov.cn/zhengce/1.htm",
+                                "piclinksurl": "",
+                                "puborg": "国务院办公厅",
+                                "source": "",
+                                "pubtime": 1667206500000,
+                                "pubtimeStr": "2022.10.31",
+                            }
+                        ],
+                    }
+                },
+            },
+        }
+        records = parse_search_results(live_like)
+        assert len(records) == 1
+        assert records[0]["url"] == "https://www.gov.cn/zhengce/1.htm"
+        assert records[0]["department"] == "国务院办公厅"
+        assert records[0]["pub_time"] == "2022.10.31"
+
+    def test_sort_time_mapped_to_pubtime(self):
+        with mock.patch("gov_policy_library.http_request") as mock_http:
+            mock_resp = mock.MagicMock()
+            mock_resp.json.return_value = {"code": 200, "searchVO": {"catMap": {}}}
+            mock_http.return_value = mock_resp
+            search_policies("营商环境", sort="time")
+            params = mock_http.call_args.kwargs["params"]
+            assert params["sort"] == "pubtime"
 
 
 # ---------------------------------------------------------------------------

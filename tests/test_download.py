@@ -311,5 +311,38 @@ class TestExtractParagraphsFromDocx(unittest.TestCase):
         self.assertEqual(result, paragraphs)
 
 
+class TestDownloadSecurityAndRps(unittest.TestCase):
+    def test_download_file_sanitizes_path_traversal(self):
+        import os
+        import tempfile
+
+        mock_resp = mock.MagicMock()
+        mock_resp.content = b"PK\x03\x04fake"
+        mock_resp.headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": 'attachment; filename="../../evil.docx"',
+        }
+        with tempfile.TemporaryDirectory() as td:
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(td)
+                with mock.patch("download._request", return_value=mock_resp):
+                    saved = dl.download_file("https://flk.npc.gov.cn/file.docx", None)
+                self.assertEqual(saved, "evil.docx")
+                self.assertTrue((Path(td) / "evil.docx").exists())
+            finally:
+                os.chdir(old_cwd)
+
+    def test_rps_updates_global_limiter(self):
+        from common import ratelimit
+
+        with mock.patch("sys.argv", ["download.py", "--rps", "2", "--cache-stats"]):
+            with self.assertRaises(SystemExit) as ctx:
+                dl.main()
+            self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(ratelimit._get_limiter().cfg.fixed_rps, 2.0)
+        self.assertEqual(ratelimit._get_limiter().mode, ratelimit.RateLimitMode.FIXED)
+
+
 if __name__ == "__main__":
     unittest.main()

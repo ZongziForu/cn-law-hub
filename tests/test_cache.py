@@ -295,11 +295,24 @@ class TestStats:
         _write_json(cm.dir, "abc", time.time() - 60)
         _touch_marker(cm.dir, 60)
         stats = cm.stats()
-        # 1 json entry = 2 files in the old counting logic...
-        # Actually with the fix: 1 json file → entries = 1 // 2 = 0...
-        # The old stats() uses len(entries)//2. Let me just verify
-        # that .last_cleanup is excluded from the file list.
-        assert stats["entries"] >= 0  # not negative
+        assert stats["entries"] == 1
+
+    def test_counts_json_and_bin_meta_accurately(self, tmp_path):
+        cm = _make_cm(tmp_path)
+        _write_json(cm.dir, "j1", time.time())
+        _write_json(cm.dir, "j2", time.time())
+        _write_bin_meta(cm.dir, "b1", time.time())
+        assert cm.stats()["entries"] == 3
+
+    def test_cleanup_handles_non_dict_json(self, tmp_path):
+        cm = _make_cm(tmp_path)
+        p = cm.dir / "list.json"
+        p.write_text("[1, 2, 3]", encoding="utf-8")
+        old = time.time() - JSON_MAX_AGE - 100
+        os.utime(p, (old, old))
+        result = cm.cleanup_expired()
+        assert result["entries_removed"] == 1
+        assert not p.exists()
 
 
 # ── clear preserves semantics ────────────────────────────────────────────

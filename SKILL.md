@@ -19,19 +19,20 @@ description: >-
 | 9 | **生态环境部法规规章** | `scripts/mee_law_crawler.py` | `mee.gov.cn` | HTML |
 | 10 | **最高人民法院发布栏目** | `scripts/court_law_crawler.py` | `court.gov.cn` | HTML |
 
-All scripts share `--search`, `--info`, `--size`, `--output`, `--rate-limit`, `--no-cache`, `--cache-stats`, `--cache-clear`. Run `python <script> --help` for full parameter lists.
+All crawler scripts share `--search`, `--info`, `--size`, `--rate-limit`, `--no-cache`, `--cache-stats`, `--cache-clear` (crawler scripts #2–#10 also accept `--output`; `scripts/download.py` uses a positional `[output]` path, and `scripts/region_classifier.py` is an offline post-processing script). Run `python <script> --help` for full parameter lists.
 
 ---
 
 # Core Rules
 
-## Search Strategy (applies to ALL data sources)
+## Search Strategy
 
 **Decide before calling the script — never default to fuzzy for everything:**
 
-- **Known title** (e.g. "物业管理条例", "北京市生活垃圾管理条例"): use `--exact` to reduce noise.
+- **Known title** (e.g. "物业管理条例", "北京市生活垃圾管理条例"): use `--exact` on `scripts/download.py` to reduce noise.
 - **Broad topic** (e.g. "出租车", "环境保护"): use fuzzy search (default).
-- **Full-text match**: add `--range content` when you need documents where the keyword appears in the body, not just the title.
+- **Full-text match**: add `--range content` (supported by `download.py`, `article_search.py`, `gov_policy_library.py`, `moj_law_crawler.py`) when you need documents where the keyword appears in the body, not just the title.
+- **Client-side filtered sources** (`party`, `mod`, `tax`, `mee`, `court`, `treaty`): no `--exact` or `--range content`; filtering runs client-side on titles/metadata.
 - **Ambiguous**: ask the user, or run both exact+fuzzy and compare.
 
 ## Status Filtering
@@ -67,7 +68,7 @@ Auto mode picks by estimated requests: **OFF** (≤10), **FIXED** 5 req/s (11–
 
 ## Caching
 
-Local file cache enabled (~/.cache/ per namespace). Search results: 1h TTL. Detail metadata: 24h. DOCX: 7 days. Use `--no-cache` to bypass, `--cache-stats` to inspect.
+Local file cache enabled (`~/.cache/` per namespace; override dir via `CN_LAW_CACHE_DIR`). Search/list results: 30min–1h TTL (30min for `gov_policy`/`moj`/`tax`, 1h for others). Detail metadata: 24h. DOCX: 7 days. Use `--no-cache` (or `CN_LAW_NO_CACHE=1`) to bypass, `--cache-stats` to inspect.
 
 ---
 
