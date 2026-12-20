@@ -13,7 +13,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from common import (
     _CacheManager,
@@ -28,11 +28,14 @@ from common import (
     sanitize_filename,
     setup_logger,
     unique_path,
+    validate_source_url,
     write_csv,
     write_json,
     write_jsonl,
     write_text,
 )
+
+ALLOWED_HOSTS = ("treaty.mfa.gov.cn",)
 
 try:
     from bs4 import BeautifulSoup
@@ -45,7 +48,7 @@ COLLECTION_URLS = {
     "双边": "shuangbian.jsp?nPageIndex_={page}",
     "多边": "duobian.jsp?nPageIndex_={page}",
 }
-DEFAULT_COLLECTIONS = ["全部", "双边", "多边"]
+DEFAULT_COLLECTIONS = ["全部"]
 HEADERS = create_crawler_headers()
 
 _cache = get_cache("npc-law-db-treaty")
@@ -55,17 +58,19 @@ _cache = get_cache("npc-law-db-treaty")
 # ---------------------------------------------------------------------------
 
 
-def fetch_html(url: str, timeout: int = 30):
+def fetch_html(url: str, timeout: int = 30, max_age: float = 86400):
+    url = validate_source_url(url, ALLOWED_HOSTS)
+    if BeautifulSoup is None:
+        raise RuntimeError("beautifulsoup4 is required: pip install beautifulsoup4")
     cache_key = _cache._key("html", url)
-    cached_html = _cache.get(cache_key, max_age=86400)
-    if cached_html and BeautifulSoup is not None:
+    cached_html = _cache.get(cache_key, max_age=max_age)
+    if cached_html:
         return BeautifulSoup(cached_html, "html.parser")
     resp = http_request("GET", url, headers=HEADERS, timeout=timeout)
     resp.encoding = "utf-8"
-    _cache.set(cache_key, resp.text)
-    if BeautifulSoup is not None:
-        return BeautifulSoup(resp.text, "html.parser")
-    return resp.text
+    if resp.text and resp.text.strip():
+        _cache.set(cache_key, resp.text)
+    return BeautifulSoup(resp.text, "html.parser")
 
 
 def parse_page_count(soup) -> int:
@@ -81,6 +86,7 @@ def parse_list_page(soup) -> list[dict]:
     if isinstance(soup, str):
         return []
     items = []
+    seen_urls: set[str] = set()
     for anchor in soup.find_all("a", href=True):
         href = anchor["href"]
         if "detail" not in href:
@@ -88,7 +94,11 @@ def parse_list_page(soup) -> list[dict]:
         title = clean_text(anchor.get("title") or anchor.get_text(" ", strip=True))
         if not title:
             continue
-        items.append({"title": title, "detail_url": urljoin(BASE_URL, href)})
+        full_url = urljoin(BASE_URL, href)
+        if full_url in seen_urls:
+            continue
+        seen_urls.add(full_url)
+        items.append({"title": title, "detail_url": full_url})
     return items
 
 
@@ -96,8 +106,8 @@ def _normalize_label(s: str) -> str:
     return re.sub(r"\s+|[：:]", "", s)
 
 
-def parse_detail(detail_url: str) -> dict:
-    soup = fetch_html(detail_url)
+def parse_detail(detail_url: str, timeout: int = 30) -> dict:
+    soup = fetch_html(detail_url, timeout=timeout, max_age=86400)
     if isinstance(soup, str):
         return {
             "title": "",
@@ -153,7 +163,7 @@ def parse_detail(detail_url: str) -> dict:
     if table:
         for anchor in table.find_all("a", href=True):
             href = anchor["href"]
-            if not href.lower().endswith(".pdf"):
+            if not urlparse(href).path.lower().endswith(".pdf"):
                 continue
             label = clean_text(anchor.get_text(" ", strip=True))
             label = label or f"preview_{pdf_index}"
@@ -190,9 +200,10 @@ def collection_page_url(collection_name: str, page: int) -> str:
 
 
 def download_file(url: str, path: Path, timeout: int = 60) -> Path:
-    resp = http_request("GET", url, headers=HEADERS, timeout=timeout)
+    url = validate_source_url(url, ALLOWED_HOSTS)
+    resp = http_request("GET", url, headers=HEADERS, timeout=timeout, stream=True)
     final_path = unique_path(path)
-    with final_path.open("wb") as fh:
+    with resp, final_path.open("wb") as fh:
         for chunk in resp.iter_content(chunk_size=1024 * 64):
             if chunk:
                 fh.write(chunk)
@@ -211,8 +222,17 @@ def search_collection(
     max_pages: int = None,
     timeout: int = 30,
 ) -> list[dict]:
+    if max_items is not None and max_items <= 0:
+        return []
+    if collection_name not in COLLECTION_URLS:
+        raise ValueError(
+            f"Unknown treaty collection '{collection_name}'. Valid: {list(COLLECTION_URLS.keys())}"
+        )
     records = []
-    first_page = fetch_html(collection_page_url(collection_name, 1), timeout=timeout)
+    seen_urls: set[str] = set()
+    first_page = fetch_html(
+        collection_page_url(collection_name, 1), timeout=timeout, max_age=3600
+    )
     page_count = parse_page_count(first_page)
     print(f'Collection "{collection_name}": {page_count} pages total', file=sys.stderr)
 
@@ -224,17 +244,22 @@ def search_collection(
             first_page
             if current_page == 1
             else fetch_html(
-                collection_page_url(collection_name, current_page), timeout=timeout
+                collection_page_url(collection_name, current_page),
+                timeout=timeout,
+                max_age=3600,
             )
         )
         items = parse_list_page(soup)
         if not items:
             break
         for item in items:
+            if item["detail_url"] in seen_urls:
+                continue
             if keyword and keyword.lower() not in item["title"].lower():
                 continue
+            seen_urls.add(item["detail_url"])
             try:
-                detail = parse_detail(item["detail_url"])
+                detail = parse_detail(item["detail_url"], timeout=timeout)
             except Exception as e:
                 detail = {
                     "title": item["title"],
@@ -268,6 +293,7 @@ def save_results(
     output_dir: Path,
     collection_name: str,
     download_files: bool = True,
+    timeout: int = 30,
 ) -> Path:
     collection_root = ensure_dir(
         output_dir / sanitize_filename(collection_name, collection_name)
@@ -283,19 +309,26 @@ def save_results(
                 / sanitize_filename(f"{record['title']}_{collection_name}", "treaty")
             )
             downloaded_files = []
+            download_errors = []
             for idx, preview in enumerate(record["preview_links"], start=1):
                 try:
-                    ext = Path(preview["url"].split("?")[0]).suffix or ".pdf"
+                    raw_ext = Path(urlparse(preview["url"]).path).suffix or ".pdf"
+                    ext = raw_ext if re.fullmatch(r"\.[A-Za-z0-9]{1,10}", raw_ext) else ".pdf"
                     filename = sanitize_filename(
                         f"{idx:02d}_{preview['label']}{ext}", f"{idx:02d}{ext}"
                     )
-                    saved_path = download_file(preview["url"], record_dir / filename)
+                    saved_path = download_file(
+                        preview["url"], record_dir / filename, timeout=max(timeout, 60)
+                    )
                     downloaded_files.append(
                         str(saved_path.relative_to(collection_root))
                     )
-                except Exception:
-                    pass
+                except Exception as e:
+                    download_errors.append(f"{preview.get('url', '')}: {e}")
+                    print(f"  [warn] Treaty PDF download failed: {e}", file=sys.stderr)
             record["downloaded_files"] = downloaded_files
+            if download_errors:
+                record["download_errors"] = download_errors
 
     write_jsonl(collection_root / "metadata.jsonl", records)
     write_csv(collection_root / "metadata.csv", records)
@@ -375,16 +408,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if args.size is not None and args.size <= 0:
+        parser.error("--size must be a positive integer")
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
     if BeautifulSoup is None:
         print("Error: pip install beautifulsoup4", file=sys.stderr)
         return 1
 
-    output_dir = Path(args.output).expanduser().resolve()
-    logger = setup_logger(output_dir, name="treaty_crawler")
-
     if args.no_cache:
-        global _cache
-        _cache = _CacheManager(enabled=False, namespace="npc-law-db-treaty")
+        _cache.enabled = False
     if args.cache_stats:
         stats = _cache.stats()
         print(f"Cache: {stats['entries']} entries, {stats['size_kb']} KB")
@@ -396,14 +429,27 @@ def main() -> int:
         return 0
 
     if args.info:
-        detail = parse_detail(args.info)
+        limiter, forced = init_limiter(args.rate_limit)
+        limiter.init_for_task(estimated_requests=1, forced_mode=forced)
+        try:
+            detail = parse_detail(args.info, timeout=args.timeout)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
         print(json.dumps(detail, ensure_ascii=False, indent=2))
+        limiter.print_summary()
         return 0
+
+    output_dir = Path(args.output).expanduser().resolve()
+    logger = setup_logger(output_dir, name="treaty_crawler")
 
     limiter, forced = init_limiter(args.rate_limit)
     collections = args.collections or DEFAULT_COLLECTIONS
+    # Treaty site has no search API; scanning pages can issue dozens/hundreds of requests
+    est_pages = args.max_pages if args.max_pages else 50
     limiter.init_for_task(
-        estimated_requests=(args.size or 100) * len(collections), forced_mode=forced
+        estimated_requests=max(est_pages, args.size or 50) * len(collections),
+        forced_mode=forced,
     )
 
     download_files = args.download and not args.no_download
@@ -424,7 +470,9 @@ def main() -> int:
             max_pages=args.max_pages,
             timeout=args.timeout,
         )
-        collection_root = save_results(records, output_dir, collection, download_files)
+        collection_root = save_results(
+            records, output_dir, collection, download_files, timeout=args.timeout
+        )
         results.append(
             {
                 "collection": collection,

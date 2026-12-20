@@ -23,6 +23,7 @@ from urllib.parse import urljoin
 
 from common import (
     _CacheManager,
+    clean_multiline_text,
     clean_text,
     create_crawler_headers,
     ensure_dir,
@@ -32,11 +33,15 @@ from common import (
     render_markdown_report,
     sanitize_filename,
     setup_logger,
+    validate_source_url,
     write_csv,
     write_json,
     write_jsonl,
     write_text,
 )
+
+ALLOWED_HOSTS = ("mee.gov.cn",)
+_NAV_TEXTS = {"首页", "尾页", "上一页", "下一页", "更多", "显示更多", "返回", "查看详情"}
 
 try:
     from bs4 import BeautifulSoup
@@ -86,12 +91,13 @@ def fetch_list_page(url: str, timeout: int = 30):
     return resp.text
 
 
-def parse_list_page(html: str, category: str = "") -> list[dict]:
+def parse_list_page(html: str, category: str = "", page_url: str = "") -> list[dict]:
     """Parse a list page to extract article links."""
     records = []
     if BeautifulSoup is None:
         return records
 
+    base = page_url or CATEGORY_URLS.get(category, BASE_URL)
     soup = BeautifulSoup(html, "html.parser")
     links = soup.find_all("a", href=True)
 
@@ -100,13 +106,14 @@ def parse_list_page(html: str, category: str = "") -> list[dict]:
         href = link["href"]
         text = link.get_text(" ", strip=True)
 
-        # Must be an article page (contains /t202... or /t20... pattern)
-        if not re.search(r"/t20\d+", href):
+        # Must be an article page (contains /t19... or /t20... pattern)
+        if not re.search(r"/t(?:19|20)\d+", href):
             continue
-        if len(text) < 5:
+        cleaned_title = clean_text(text)
+        if len(cleaned_title) < 2 or cleaned_title in _NAV_TEXTS:
             continue
 
-        full_url = urljoin(BASE_URL, href)
+        full_url = urljoin(base, href)
         if full_url in seen_urls:
             continue
         seen_urls.add(full_url)
@@ -120,14 +127,16 @@ def parse_list_page(html: str, category: str = "") -> list[dict]:
                 sub_cat = "xzfg"
             elif "/gzk/" in href or "/gz/" in href:
                 sub_cat = "gz"
-            elif "/bz/" in href:
-                sub_cat = "bz"
+            elif "/sthjshpczd/" in href:
+                sub_cat = "sthjshpczd"
+            elif "/zfjs/" in href:
+                sub_cat = "zfjs"
 
         records.append(
             {
                 "source": "mee_law",
                 "category": sub_cat,
-                "title": clean_text(text),
+                "title": cleaned_title,
                 "url": full_url,
             }
         )
@@ -142,6 +151,10 @@ def parse_list_page(html: str, category: str = "") -> list[dict]:
 
 def fetch_detail(detail_url: str, timeout: int = 30) -> dict:
     """Fetch and parse an article detail page."""
+    detail_url = validate_source_url(detail_url, ALLOWED_HOSTS)
+    if BeautifulSoup is None:
+        raise RuntimeError("beautifulsoup4 is required: pip install beautifulsoup4")
+
     cache_key = _cache._key("detail", detail_url)
     cached = _cache.get(cache_key, max_age=86400)
     if cached:
@@ -157,51 +170,53 @@ def fetch_detail(detail_url: str, timeout: int = 30) -> dict:
         "publish_date": "",
     }
 
-    if BeautifulSoup is not None:
-        soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(resp.text, "html.parser")
 
-        title_node = (
-            soup.select_one("h1")
-            or soup.select_one(".article-title")
-            or soup.select_one(".title")
-            or soup.select_one("h2")
-            or soup.select_one(".bt")
-        )
-        if title_node:
-            result["title"] = clean_text(title_node.get_text(" ", strip=True))
+    title_node = (
+        soup.select_one("h1")
+        or soup.select_one(".article-title")
+        or soup.select_one(".title")
+        or soup.select_one("h2")
+        or soup.select_one(".bt")
+    )
+    if title_node:
+        result["title"] = clean_text(title_node.get_text(" ", strip=True))
 
-        content_node = (
-            soup.select_one(".article-content")
-            or soup.select_one(".content")
-            or soup.select_one("#content")
-            or soup.select_one(".pages_content")
-            or soup.select_one(".TRS_Editor")
-            or soup.select_one(".con_text")
-            or soup.select_one("main")
-            or soup.select_one("article")
-        )
-        if content_node:
-            result["content_text"] = clean_text(content_node.get_text("\n", strip=True))
+    content_node = (
+        soup.select_one(".article-content")
+        or soup.select_one(".content")
+        or soup.select_one("#content")
+        or soup.select_one(".pages_content")
+        or soup.select_one(".TRS_Editor")
+        or soup.select_one(".con_text")
+        or soup.select_one("main")
+        or soup.select_one("article")
+    )
+    if content_node:
+        for tag in content_node.select("script, style"):
+            tag.decompose()
+        result["content_text"] = clean_multiline_text(content_node.get_text("\n", strip=True))
 
-        date_node = (
-            soup.select_one(".date")
-            or soup.select_one(".time")
-            or soup.select_one(".pub-date")
-            or soup.select_one(".publish-time")
-            or soup.select_one(".sj")
-        )
-        if date_node:
-            result["publish_date"] = clean_text(date_node.get_text(" ", strip=True))
+    date_node = (
+        soup.select_one(".date")
+        or soup.select_one(".time")
+        or soup.select_one(".pub-date")
+        or soup.select_one(".publish-time")
+        or soup.select_one(".sj")
+    )
+    if date_node:
+        result["publish_date"] = clean_text(date_node.get_text(" ", strip=True))
 
-        # Try to find date in URL path
-        if not result["publish_date"]:
-            date_match = re.search(r"/(t20\d{2})(\d{2})(\d{2})", detail_url)
-            if date_match:
-                result["publish_date"] = (
-                    f"{date_match.group(1)[1:5]}-{date_match.group(2)}-{date_match.group(3)}"
-                )
+    # Try to find date in URL path
+    if not result["publish_date"]:
+        date_match = re.search(r"/t((?:19|20)\d{2})(\d{2})(\d{2})", detail_url)
+        if date_match:
+            result["publish_date"] = (
+                f"{date_match.group(1)}-{date_match.group(2)}-{date_match.group(3)}"
+            )
 
-    _cache.set(cache_key, result)
+    if result["title"] or result["content_text"]:
+        _cache.set(cache_key, result)
     return result
 
 
@@ -222,7 +237,14 @@ def search_collect(
     keyword: str = "", category: str = "", max_items: int = 20, timeout: int = 30
 ) -> list[dict]:
     """Search and collect environmental regulations."""
+    if max_items <= 0:
+        return []
+    if category and category != "全部" and category not in CATEGORY_MAP:
+        raise ValueError(
+            f"Unknown category '{category}'. Valid: {list(CATEGORY_MAP.keys())}"
+        )
     records = []
+    seen_urls: set[str] = set()
     cat_key = CATEGORY_MAP.get(category, "")
 
     if cat_key:
@@ -236,7 +258,7 @@ def search_collect(
 
         url = CATEGORY_URLS.get(cat, f"{FG_BASE}/{cat}/")
         html = fetch_list_page(url, timeout=timeout)
-        items = parse_list_page(html, category=cat)
+        items = parse_list_page(html, category=cat, page_url=url)
 
         if keyword:
             items = search_keyword_in_records(items, keyword)
@@ -244,6 +266,11 @@ def search_collect(
         for item in items:
             if len(records) >= max_items:
                 break
+            item_url = item.get("url", "")
+            if item_url and item_url in seen_urls:
+                continue
+            if item_url:
+                seen_urls.add(item_url)
             records.append(item)
 
     return records
@@ -348,16 +375,17 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
+    if args.size <= 0:
+        parser.error("--size must be a positive integer")
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
+
     if BeautifulSoup is None:
         print("Error: pip install beautifulsoup4", file=sys.stderr)
         return 1
 
-    output_dir = Path(args.output).expanduser().resolve()
-    logger = setup_logger(output_dir, name="mee_law_crawler")
-
     if args.no_cache:
-        global _cache
-        _cache = _CacheManager(enabled=False, namespace="mee-law-db")
+        _cache.enabled = False
     if args.cache_stats:
         stats = _cache.stats()
         print(f"Cache: {stats['entries']} entries, {stats['size_kb']} KB")
@@ -369,31 +397,47 @@ def main() -> int:
         return 0
 
     if args.info:
-        detail = fetch_detail(args.info)
+        limiter, forced = init_limiter(args.rate_limit)
+        limiter.init_for_task(estimated_requests=1, forced_mode=forced)
+        try:
+            detail = fetch_detail(args.info, timeout=args.timeout)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
         print(json.dumps(detail, ensure_ascii=False, indent=2))
+        limiter.print_summary()
         return 0
 
     if not args.search and args.category == "全部":
         parser.print_help()
         return 1
 
+    output_dir = Path(args.output).expanduser().resolve()
+    logger = setup_logger(output_dir, name="mee_law_crawler")
+
     limiter, forced = init_limiter(args.rate_limit)
-    limiter.init_for_task(estimated_requests=max(1, 5), forced_mode=forced)
+    est = 1 if args.category != "全部" else len(CATEGORY_URLS)
+    limiter.init_for_task(estimated_requests=max(1, est), forced_mode=forced)
 
     logger.info(
         "Start: keyword=%s, category=%s, size=%d", args.search, args.category, args.size
     )
 
-    records = search_collect(
-        keyword=args.search or "",
-        category=args.category,
-        max_items=args.size,
-        timeout=args.timeout,
-    )
+    try:
+        records = search_collect(
+            keyword=args.search or "",
+            category=args.category,
+            max_items=args.size,
+            timeout=args.timeout,
+        )
+    except Exception as e:
+        logger.error("Search failed: %s", e)
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
     if not records:
         print("No results found.")
-        return 1
+        return 0
 
     print(f"Found {len(records)} results:")
     cat_names = {v: k for k, v in CATEGORY_MAP.items()}
@@ -404,8 +448,10 @@ def main() -> int:
             print(f"     链接: {rec['url']}")
         print()
 
-    save_results(records, output_dir, keyword=args.search or "", category=args.category)
-    print(f"Results saved to: {output_dir}")
+    saved_root = save_results(
+        records, output_dir, keyword=args.search or "", category=args.category
+    )
+    print(f"Results saved to: {saved_root}")
     limiter.print_summary()
     logger.info("Done: %d records", len(records))
     return 0

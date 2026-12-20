@@ -23,6 +23,7 @@ from urllib.parse import urljoin
 
 from common import (
     _CacheManager,
+    clean_multiline_text,
     clean_text,
     create_crawler_headers,
     ensure_dir,
@@ -32,11 +33,16 @@ from common import (
     render_markdown_report,
     sanitize_filename,
     setup_logger,
+    validate_source_url,
     write_csv,
     write_json,
     write_jsonl,
     write_text,
 )
+
+ALLOWED_HOSTS = ("court.gov.cn",)
+DEFAULT_MAX_PAGES = 20
+_NAV_TEXTS = {"首页", "尾页", "上一页", "下一页", "更多", "显示更多", "返回", "查看详情"}
 
 try:
     from bs4 import BeautifulSoup
@@ -92,7 +98,7 @@ def fetch_list_page(category_id: str, page: int = 1, timeout: int = 30):
     return resp.text
 
 
-def parse_list_page(html: str) -> tuple[list[dict], int]:
+def parse_list_page(html: str, category_id: str = "") -> tuple[list[dict], int]:
     """Parse list page HTML into structured records.
 
     Returns:
@@ -116,7 +122,8 @@ def parse_list_page(html: str) -> tuple[list[dict], int]:
 
         if "/fabu/xiangqing/" not in href:
             continue
-        if len(text) < 5:
+        cleaned_title = clean_text(text)
+        if len(cleaned_title) < 2 or cleaned_title in _NAV_TEXTS:
             continue
 
         full_url = urljoin(BASE_URL, href)
@@ -127,15 +134,17 @@ def parse_list_page(html: str) -> tuple[list[dict], int]:
         records.append(
             {
                 "source": "court_law",
-                "title": clean_text(text),
+                "title": cleaned_title,
                 "url": full_url,
             }
         )
 
-    # Find total page count from pagination links
-    pagination = soup.find_all("a", href=re.compile(r"/fabu/gengduo/\d+_\d+"))
+    # Scope pagination links to the current category_id when provided
+    cat_pat = re.escape(category_id) if category_id else r"\d+"
+    page_re = re.compile(rf"/fabu/gengduo/{cat_pat}_(\d+)(?:\.html)?$")
+    pagination = soup.find_all("a", href=page_re)
     for a in pagination:
-        match = re.search(r"_(\d+)\.html$", a.get("href", ""))
+        match = page_re.search(a.get("href", ""))
         if match:
             p = int(match.group(1))
             if p > total_pages:
@@ -144,11 +153,11 @@ def parse_list_page(html: str) -> tuple[list[dict], int]:
     # Also check the first page for 尾页 link
     last_link = soup.find(
         "a",
-        href=re.compile(r"/fabu/gengduo/\d+_\d+\.html$"),
+        href=page_re,
         string=re.compile(r"尾页"),
     )
     if last_link:
-        match = re.search(r"_(\d+)\.html$", last_link.get("href", ""))
+        match = page_re.search(last_link.get("href", ""))
         if match:
             total_pages = max(total_pages, int(match.group(1)))
 
@@ -162,6 +171,10 @@ def parse_list_page(html: str) -> tuple[list[dict], int]:
 
 def fetch_detail(detail_url: str, timeout: int = 30) -> dict:
     """Fetch and parse a judicial document detail page."""
+    detail_url = validate_source_url(detail_url, ALLOWED_HOSTS)
+    if BeautifulSoup is None:
+        raise RuntimeError("beautifulsoup4 is required: pip install beautifulsoup4")
+
     cache_key = _cache._key("detail", detail_url)
     cached = _cache.get(cache_key, max_age=86400)
     if cached:
@@ -178,39 +191,42 @@ def fetch_detail(detail_url: str, timeout: int = 30) -> dict:
         "source": "",
     }
 
-    if BeautifulSoup is not None:
-        soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(resp.text, "html.parser")
 
-        # Title from h1
-        h1 = soup.select_one("h1")
-        if h1:
-            result["title"] = clean_text(h1.get_text(" ", strip=True))
+    # Title from h1
+    h1 = soup.select_one("h1")
+    if h1:
+        result["title"] = clean_text(h1.get_text(" ", strip=True))
 
-        # Content
-        content = (
-            soup.select_one("div.detail")
-            or soup.select_one("div.txt_txt")
-            or soup.select_one("div.txt big")
-            or soup.select_one("div.content")
-            or soup.select_one("article")
-            or soup.select_one("main")
-        )
-        if content:
-            result["content_text"] = clean_text(content.get_text("\n", strip=True))
+    # Content
+    content = (
+        soup.select_one("div.detail")
+        or soup.select_one("div.txt_txt")
+        or soup.select_one("div.txt_big")
+        or soup.select_one("div.txt")
+        or soup.select_one("div.content")
+        or soup.select_one("article")
+        or soup.select_one("main")
+    )
+    if content:
+        for tag in content.select("script, style"):
+            tag.decompose()
+        result["content_text"] = clean_multiline_text(content.get_text("\n", strip=True))
 
-        # Parse date and source from the detail page text
-        full_text = soup.get_text("\n", strip=True)
-        date_match = re.search(
-            r"发布时间[：:]\s*(\d{4}-\d{2}-\d{2}\s*\d{2}:\d{2})", full_text
-        )
-        if date_match:
-            result["publish_date"] = date_match.group(1)
+    # Parse date and source from the detail page text
+    full_text = soup.get_text("\n", strip=True)
+    date_match = re.search(
+        r"发布时间[：:]\s*(\d{4}-\d{2}-\d{2}\s*\d{2}:\d{2})", full_text
+    )
+    if date_match:
+        result["publish_date"] = date_match.group(1)
 
-        source_match = re.search(r"来源[：:]\s*([^\n]{2,30})", full_text)
-        if source_match:
-            result["source"] = clean_text(source_match.group(1))
+    source_match = re.search(r"来源[：:]\s*([^\n]{2,30})", full_text)
+    if source_match:
+        result["source"] = clean_text(source_match.group(1))
 
-    _cache.set(cache_key, result)
+    if result["title"] or result["content_text"]:
+        _cache.set(cache_key, result)
     return result
 
 
@@ -228,16 +244,27 @@ def search_keyword_in_records(records: list[dict], keyword: str) -> list[dict]:
 
 
 def search_collect(
-    keyword: str = "", category: str = "", max_items: int = 20, timeout: int = 30
+    keyword: str = "",
+    category: str = "",
+    max_items: int = 20,
+    timeout: int = 30,
+    max_pages: int = DEFAULT_MAX_PAGES,
 ) -> list[dict]:
     """Search and collect judicial documents."""
+    if max_items <= 0:
+        return []
+    if category and category != "全部" and category not in CATEGORY_MAP:
+        raise ValueError(
+            f"Unknown category '{category}'. Valid: {list(CATEGORY_MAP.keys())}"
+        )
     records = []
+    seen_urls: set[str] = set()
     cat_key = CATEGORY_MAP.get(category, "")
 
     if cat_key:
         categories_to_fetch = [cat_key]
     else:
-        # Default to司法解释 and 司法文件 for "全部"
+        # Default to 司法解释 and 司法文件 for "全部"
         categories_to_fetch = ["16", "17"]
 
     for cat_id in categories_to_fetch:
@@ -247,9 +274,11 @@ def search_collect(
         page = 1
         total_pages = 1
 
-        while len(records) < max_items and page <= total_pages:
+        while len(records) < max_items and page <= total_pages and page <= max_pages:
             html = fetch_list_page(cat_id, page=page, timeout=timeout)
-            items, total_pages = parse_list_page(html)
+            items, parsed_pages = parse_list_page(html, category_id=cat_id)
+            if parsed_pages > total_pages:
+                total_pages = parsed_pages
 
             if not items:
                 break
@@ -260,6 +289,11 @@ def search_collect(
             for item in items:
                 if len(records) >= max_items:
                     break
+                url = item.get("url", "")
+                if url and url in seen_urls:
+                    continue
+                if url:
+                    seen_urls.add(url)
                 item["category"] = CATEGORY_NAMES.get(cat_id, f"栏目{cat_id}")
                 records.append(item)
 
@@ -345,6 +379,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Filter by category (default: 全部)",
     )
     parser.add_argument("--size", type=int, default=20, help="Max items (default: 20)")
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=DEFAULT_MAX_PAGES,
+        help=f"Max pages to scan per category (default: {DEFAULT_MAX_PAGES})",
+    )
     parser.add_argument("--info", metavar="URL", help="Fetch detail page")
     parser.add_argument(
         "--output",
@@ -366,16 +406,19 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
+    if args.size <= 0:
+        parser.error("--size must be a positive integer")
+    if args.max_pages <= 0:
+        parser.error("--max-pages must be a positive integer")
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
+
     if BeautifulSoup is None:
         print("Error: pip install beautifulsoup4", file=sys.stderr)
         return 1
 
-    output_dir = Path(args.output).expanduser().resolve()
-    logger = setup_logger(output_dir, name="court_law_crawler")
-
     if args.no_cache:
-        global _cache
-        _cache = _CacheManager(enabled=False, namespace="court-law-db")
+        _cache.enabled = False
     if args.cache_stats:
         stats = _cache.stats()
         print(f"Cache: {stats['entries']} entries, {stats['size_kb']} KB")
@@ -387,33 +430,48 @@ def main() -> int:
         return 0
 
     if args.info:
-        detail = fetch_detail(args.info)
+        limiter, forced = init_limiter(args.rate_limit)
+        limiter.init_for_task(estimated_requests=1, forced_mode=forced)
+        try:
+            detail = fetch_detail(args.info, timeout=args.timeout)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
         print(json.dumps(detail, ensure_ascii=False, indent=2))
+        limiter.print_summary()
         return 0
 
     if not args.search and args.category == "全部":
         parser.print_help()
         return 1
 
+    output_dir = Path(args.output).expanduser().resolve()
+    logger = setup_logger(output_dir, name="court_law_crawler")
+
     limiter, forced = init_limiter(args.rate_limit)
-    limiter.init_for_task(
-        estimated_requests=max(1, args.size // 20 + 5), forced_mode=forced
-    )
+    est = max(args.size // 20 + 5, args.max_pages if args.search else 5)
+    limiter.init_for_task(estimated_requests=est, forced_mode=forced)
 
     logger.info(
         "Start: keyword=%s, category=%s, size=%d", args.search, args.category, args.size
     )
 
-    records = search_collect(
-        keyword=args.search or "",
-        category=args.category,
-        max_items=args.size,
-        timeout=args.timeout,
-    )
+    try:
+        records = search_collect(
+            keyword=args.search or "",
+            category=args.category,
+            max_items=args.size,
+            timeout=args.timeout,
+            max_pages=args.max_pages,
+        )
+    except Exception as e:
+        logger.error("Search failed: %s", e)
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
     if not records:
         print("No results found.")
-        return 1
+        return 0
 
     print(f"Found {len(records)} results:")
     for i, rec in enumerate(records, 1):
@@ -422,8 +480,10 @@ def main() -> int:
             print(f"     链接: {rec['url']}")
         print()
 
-    save_results(records, output_dir, keyword=args.search or "", category=args.category)
-    print(f"Results saved to: {output_dir}")
+    saved_root = save_results(
+        records, output_dir, keyword=args.search or "", category=args.category
+    )
+    print(f"Results saved to: {saved_root}")
     limiter.print_summary()
     logger.info("Done: %d records", len(records))
     return 0

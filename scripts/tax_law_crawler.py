@@ -20,6 +20,8 @@ Usage:
 import argparse
 import json
 import re
+import sys
+import threading
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -28,6 +30,7 @@ import requests
 from common import (
     DEFAULT_USER_AGENT,
     _CacheManager,
+    clean_multiline_text,
     clean_text,
     ensure_dir,
     get_cache,
@@ -36,11 +39,15 @@ from common import (
     render_markdown_report,
     sanitize_filename,
     setup_logger,
+    validate_source_url,
     write_csv,
     write_json,
     write_jsonl,
     write_text,
 )
+
+ALLOWED_HOSTS = ("chinatax.gov.cn",)
+DEFAULT_MAX_PAGES = 20
 
 try:
     from bs4 import BeautifulSoup
@@ -68,6 +75,8 @@ HEADERS = {
 }
 
 CHANNEL_ID_CACHE = {}  # codeName -> channelId
+_CHANNEL_ID_LOCK = threading.Lock()
+CATEGORY_NAMES = {v: k for k, v in CATEGORY_MAP.items() if v}
 
 _cache = get_cache("tax-law-db")
 
@@ -79,7 +88,8 @@ _cache = get_cache("tax-law-db")
 
 def discover_channel_id(session, code_name: str) -> str:
     """Visit a category page to extract the channelId from the page source."""
-    cached = CHANNEL_ID_CACHE.get(code_name)
+    with _CHANNEL_ID_LOCK:
+        cached = CHANNEL_ID_CACHE.get(code_name)
     if cached:
         return cached
 
@@ -89,6 +99,7 @@ def discover_channel_id(session, code_name: str) -> str:
         f"/zcfgk/{code_name}/listflfg_fg.html",
         f"/zcfgk/{code_name}/list_guizhang.html",
     ]
+    errors: list[str] = []
 
     for path in possible_paths:
         url = f"{BASE_URL}{path}"
@@ -98,24 +109,25 @@ def discover_channel_id(session, code_name: str) -> str:
             match = re.search(r'channelId\s*=\s*["\']([^"\']+)["\']', resp.text)
             if match:
                 channel_id = match.group(1)
-                CHANNEL_ID_CACHE[code_name] = channel_id
+                with _CHANNEL_ID_LOCK:
+                    CHANNEL_ID_CACHE[code_name] = channel_id
                 return channel_id
-        except Exception:
+        except Exception as e:
+            errors.append(f"{path}: {e}")
             continue
 
-    # Fallback: use the main page
+    # Fallback: use the main page (do not permanently poison category cache)
     try:
         resp = http_request("GET", f"{BASE_URL}/", headers=HEADERS, session=session, timeout=15)
         resp.encoding = "utf-8"
         match = re.search(r'channelId\s*=\s*["\']([^"\']+)["\']', resp.text)
         if match:
-            channel_id = match.group(1)
-            CHANNEL_ID_CACHE[code_name] = channel_id
-            return channel_id
-    except Exception:
-        pass
+            return match.group(1)
+    except Exception as e:
+        errors.append(f"/: {e}")
 
-    raise RuntimeError(f"Cannot discover channelId for {code_name}")
+    detail = "; ".join(errors) if errors else "no channelId found"
+    raise RuntimeError(f"Cannot discover channelId for {code_name} ({detail})")
 
 
 # ---------------------------------------------------------------------------
@@ -165,35 +177,41 @@ def fetch_category(
         timeout=timeout,
     )
     data = resp.json()
-    _cache.set(cache_key, data)
+    if isinstance(data, dict) and isinstance((data.get("results") or {}).get("data"), dict):
+        _cache.set(cache_key, data)
     return data
 
 
 def parse_results(data: dict) -> list[dict]:
     """Parse API response into structured records."""
     records = []
-    results_data = data.get("results", {}).get("data", {})
-    items = results_data.get("results", [])
+    if not isinstance(data, dict):
+        return records
+    results_data = (data.get("results") or {}).get("data") or {}
+    items = results_data.get("results") or []
 
     for item in items:
+        if not isinstance(item, dict):
+            continue
         title = clean_text(item.get("titleHtml", ""))
         if not title:
             continue
 
         # Extract metadata from domainMetaList
         metadata = {}
-        for meta_group in item.get("domainMetaList", []):
-            group_name = meta_group.get("domainMetadataName", "")
-            for entry in meta_group.get("resultList", []):
+        for meta_group in item.get("domainMetaList") or []:
+            if not isinstance(meta_group, dict):
+                continue
+            for entry in meta_group.get("resultList") or []:
                 key = entry.get("key", "")
                 value = entry.get("value", "")
                 if key and value:
                     metadata[key] = value
 
-        # Build URL
+        # Build URL (prefer HTTPS on chinatax.gov.cn)
         url = item.get("url", "")
         if url and not url.startswith("http"):
-            url = urljoin("http://www.chinatax.gov.cn", url)
+            url = urljoin("https://www.chinatax.gov.cn", url)
 
         records.append(
             {
@@ -213,7 +231,9 @@ def parse_results(data: dict) -> list[dict]:
 
 def get_total_count(data: dict) -> int:
     """Extract total count from API response."""
-    return data.get("results", {}).get("data", {}).get("total", 0)
+    if not isinstance(data, dict):
+        return 0
+    return int(((data.get("results") or {}).get("data") or {}).get("total") or 0)
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +243,10 @@ def get_total_count(data: dict) -> int:
 
 def fetch_detail(detail_url: str, timeout: int = 30) -> dict:
     """Fetch and parse a tax regulation detail page."""
+    detail_url = validate_source_url(detail_url, ALLOWED_HOSTS)
+    if BeautifulSoup is None:
+        raise RuntimeError("beautifulsoup4 is required: pip install beautifulsoup4")
+
     cache_key = _cache._key("detail", detail_url)
     cached = _cache.get(cache_key, max_age=86400)
     if cached:
@@ -238,43 +262,45 @@ def fetch_detail(detail_url: str, timeout: int = 30) -> dict:
         "publish_date": "",
     }
 
-    if BeautifulSoup is not None:
-        soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(resp.text, "html.parser")
 
-        title_node = (
-            soup.select_one("h1")
-            or soup.select_one(".article-title")
-            or soup.select_one(".title")
-            or soup.select_one("h2")
-            or soup.select_one(".bt")
-        )
-        if title_node:
-            result["title"] = clean_text(title_node.get_text(" ", strip=True))
+    title_node = (
+        soup.select_one("h1")
+        or soup.select_one(".article-title")
+        or soup.select_one(".title")
+        or soup.select_one("h2")
+        or soup.select_one(".bt")
+    )
+    if title_node:
+        result["title"] = clean_text(title_node.get_text(" ", strip=True))
 
-        content_node = (
-            soup.select_one(".article-content")
-            or soup.select_one(".content")
-            or soup.select_one("#content")
-            or soup.select_one(".pages_content")
-            or soup.select_one(".TRS_Editor")
-            or soup.select_one(".con_text")
-            or soup.select_one("main")
-            or soup.select_one("article")
-        )
-        if content_node:
-            result["content_text"] = clean_text(content_node.get_text("\n", strip=True))
+    content_node = (
+        soup.select_one(".article-content")
+        or soup.select_one(".content")
+        or soup.select_one("#content")
+        or soup.select_one(".pages_content")
+        or soup.select_one(".TRS_Editor")
+        or soup.select_one(".con_text")
+        or soup.select_one("main")
+        or soup.select_one("article")
+    )
+    if content_node:
+        for tag in content_node.select("script, style"):
+            tag.decompose()
+        result["content_text"] = clean_multiline_text(content_node.get_text("\n", strip=True))
 
-        date_node = (
-            soup.select_one(".date")
-            or soup.select_one(".time")
-            or soup.select_one(".pub-date")
-            or soup.select_one(".publish-time")
-            or soup.select_one(".sj")
-        )
-        if date_node:
-            result["publish_date"] = clean_text(date_node.get_text(" ", strip=True))
+    date_node = (
+        soup.select_one(".date")
+        or soup.select_one(".time")
+        or soup.select_one(".pub-date")
+        or soup.select_one(".publish-time")
+        or soup.select_one(".sj")
+    )
+    if date_node:
+        result["publish_date"] = clean_text(date_node.get_text(" ", strip=True))
 
-    _cache.set(cache_key, result)
+    if result["title"] or result["content_text"]:
+        _cache.set(cache_key, result)
     return result
 
 
@@ -303,9 +329,17 @@ def search_collect(
     category: str = "",
     max_items: int = 20,
     timeout: int = 30,
+    max_pages: int = DEFAULT_MAX_PAGES,
 ) -> list[dict]:
     """Search and collect tax regulations."""
+    if max_items <= 0:
+        return []
+    if category and category != "全部" and category not in CATEGORY_MAP:
+        raise ValueError(
+            f"Unknown category '{category}'. Valid: {list(CATEGORY_MAP.keys())}"
+        )
     records = []
+    seen_urls: set[str] = set()
     cat_key = CATEGORY_MAP.get(category, "")
 
     if cat_key:
@@ -313,14 +347,18 @@ def search_collect(
     else:
         categories_to_fetch = [v for v in CATEGORY_MAP.values() if v]
 
+    # When client-side keyword filtering is active, always pull full 20-item pages
+    # to avoid tiny-page full-history scans.
+    page_size = 20 if keyword else min(max_items, 20)
+
     for code_name in categories_to_fetch:
         if len(records) >= max_items:
             break
 
         page = 1
-        page_size = min(max_items, 20)
+        cat_label = CATEGORY_NAMES.get(code_name, code_name)
 
-        while len(records) < max_items:
+        while len(records) < max_items and page <= max_pages:
             data = fetch_category(
                 session, code_name, page=page, size=page_size, timeout=timeout
             )
@@ -335,6 +373,12 @@ def search_collect(
             for item in items:
                 if len(records) >= max_items:
                     break
+                url = item.get("url", "")
+                if url and url in seen_urls:
+                    continue
+                if url:
+                    seen_urls.add(url)
+                item["category"] = cat_label
                 records.append(item)
 
             total = get_total_count(data)
@@ -363,11 +407,12 @@ def save_results(
 
     cat_counts = {}
     for row in records:
-        c = "未知"
-        for cn, cc in CATEGORY_MAP.items():
-            if cc and cc in (row.get("url", "")):
-                c = cn
-                break
+        c = row.get("category", "") or "未知"
+        if c == "未知":
+            for cn, cc in CATEGORY_MAP.items():
+                if cc and cc in (row.get("url", "")):
+                    c = cn
+                    break
         cat_counts[c] = cat_counts.get(c, 0) + 1
 
     stats = {
@@ -427,6 +472,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Filter by category (default: 全部)",
     )
     parser.add_argument("--size", type=int, default=20, help="Max items (default: 20)")
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=DEFAULT_MAX_PAGES,
+        help=f"Max pages to scan per category (default: {DEFAULT_MAX_PAGES})",
+    )
     parser.add_argument("--info", metavar="URL", help="Fetch detail page")
     parser.add_argument(
         "--output",
@@ -448,12 +499,15 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
-    output_dir = Path(args.output).expanduser().resolve()
-    logger = setup_logger(output_dir, name="tax_law_crawler")
+    if args.size <= 0:
+        parser.error("--size must be a positive integer")
+    if args.max_pages <= 0:
+        parser.error("--max-pages must be a positive integer")
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
 
     if args.no_cache:
-        global _cache
-        _cache = _CacheManager(enabled=False, namespace="tax-law-db")
+        _cache.enabled = False
     if args.cache_stats:
         stats = _cache.stats()
         print(f"Cache: {stats['entries']} entries, {stats['size_kb']} KB")
@@ -465,36 +519,54 @@ def main() -> int:
         return 0
 
     if args.info:
-        detail = fetch_detail(args.info)
+        if BeautifulSoup is None:
+            print("Error: pip install beautifulsoup4", file=sys.stderr)
+            return 1
+        limiter, forced = init_limiter(args.rate_limit)
+        limiter.init_for_task(estimated_requests=1, forced_mode=forced)
+        try:
+            detail = fetch_detail(args.info, timeout=args.timeout)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
         print(json.dumps(detail, ensure_ascii=False, indent=2))
+        limiter.print_summary()
         return 0
 
     if not args.search and args.category == "全部":
         parser.print_help()
         return 1
 
+    output_dir = Path(args.output).expanduser().resolve()
+    logger = setup_logger(output_dir, name="tax_law_crawler")
+
     limiter, forced = init_limiter(args.rate_limit)
+    cat_count = 1 if args.category != "全部" else len(CATEGORY_MAP) - 1
+    est = max(args.size // 20 + 2, cat_count * (5 if args.search else 2))
+    limiter.init_for_task(estimated_requests=est, forced_mode=forced)
 
     logger.info(
         "Start: keyword=%s, category=%s, size=%d", args.search, args.category, args.size
     )
 
-    session = create_session()
-    limiter.init_for_task(
-        estimated_requests=max(1, args.size // 20 + 5), forced_mode=forced
-    )
-
-    records = search_collect(
-        session,
-        keyword=args.search or "",
-        category=args.category,
-        max_items=args.size,
-        timeout=args.timeout,
-    )
+    try:
+        session = create_session()
+        records = search_collect(
+            session,
+            keyword=args.search or "",
+            category=args.category,
+            max_items=args.size,
+            timeout=args.timeout,
+            max_pages=args.max_pages,
+        )
+    except Exception as e:
+        logger.error("Search failed: %s", e)
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
     if not records:
         print("No results found.")
-        return 1
+        return 0
 
     print(f"Found {len(records)} results:")
     for i, rec in enumerate(records, 1):
@@ -507,8 +579,10 @@ def main() -> int:
             print(f"     链接: {rec['url']}")
         print()
 
-    save_results(records, output_dir, keyword=args.search or "", category=args.category)
-    print(f"Results saved to: {output_dir}")
+    saved_root = save_results(
+        records, output_dir, keyword=args.search or "", category=args.category
+    )
+    print(f"Results saved to: {saved_root}")
     limiter.print_summary()
     logger.info("Done: %d records", len(records))
     return 0

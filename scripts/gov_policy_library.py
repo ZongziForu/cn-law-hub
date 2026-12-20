@@ -16,10 +16,13 @@ Usage:
 import argparse
 import json
 import re
+import sys
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from common import (
     _CacheManager,
+    clean_multiline_text,
     clean_text,
     create_crawler_headers,
     ensure_dir,
@@ -29,11 +32,15 @@ from common import (
     render_markdown_report,
     sanitize_filename,
     setup_logger,
+    validate_source_url,
     write_csv,
     write_json,
     write_jsonl,
     write_text,
 )
+
+ALLOWED_HOSTS = ("gov.cn",)
+_CST = timezone(timedelta(hours=8))
 
 try:
     from bs4 import BeautifulSoup
@@ -90,13 +97,14 @@ def search_policies(
         year: Filter by publication year (e.g., '2024')
         department: Filter by department name
     """
+    resolved_sort = SORT_MAP.get(sort, sort)
     cache_key = _cache._key(
         "search",
         keyword,
         str(page),
         str(size),
         search_field,
-        sort,
+        resolved_sort,
         topic,
         category,
         year,
@@ -110,7 +118,7 @@ def search_policies(
         "t": topic,
         "q": keyword,
         "searchfield": search_field,
-        "sort": sort,
+        "sort": resolved_sort,
         "sortType": 1,
         "p": page,
         "n": size,
@@ -131,37 +139,69 @@ def search_policies(
         timeout=timeout,
     )
     data = resp.json()
-    _cache.set(cache_key, data)
+    if isinstance(data, dict) and data.get("code") == 200:
+        _cache.set(cache_key, data)
     return data
+
+
+def _format_pubtime(value) -> str:
+    """Format pubtime which may be a date string or 10/13-digit epoch timestamp."""
+    if value is None or value == "":
+        return ""
+    text = clean_text(value)
+    if re.fullmatch(r"\d{13}", text):
+        try:
+            dt = datetime.fromtimestamp(int(text) / 1000.0, tz=_CST)
+            return dt.strftime("%Y-%m-%d")
+        except (OSError, OverflowError, ValueError):
+            return text
+    if re.fullmatch(r"\d{10}", text):
+        try:
+            dt = datetime.fromtimestamp(int(text), tz=_CST)
+            return dt.strftime("%Y-%m-%d")
+        except (OSError, OverflowError, ValueError):
+            return text
+    return text
 
 
 def parse_search_results(data: dict) -> list[dict]:
     """Extract search results from API response."""
     results = []
-    if data.get("code") != 200:
+    if not isinstance(data, dict) or data.get("code") != 200:
         return results
 
-    search_vo = data.get("searchVO", {})
-    cat_map = search_vo.get("catMap", {})
+    search_vo = data.get("searchVO") or {}
+    cat_map = search_vo.get("catMap") or {}
 
     for cat_name, cat_data in cat_map.items():
-        items = cat_data.get("listVO", [])
+        if not isinstance(cat_data, dict):
+            continue
+        items = cat_data.get("listVO") or []
         for item in items:
+            if not isinstance(item, dict):
+                continue
             title = clean_text(item.get("title", ""))
             if not title:
                 continue
+            raw_url = item.get("url") or item.get("piclinksurl") or ""
+            pub_time = clean_text(item.get("pubtimeStr", "")) or _format_pubtime(
+                item.get("pubtime", "")
+            )
+            department = clean_text(
+                item.get("puborg") or item.get("fwdw") or item.get("source") or ""
+            )
             results.append(
                 {
                     "source": "gov_policy_library",
                     "category": cat_name,
                     "title": title,
-                    "url": item.get("piclinksurl", ""),
+                    "url": raw_url,
                     "code": item.get("code", ""),
                     "pcode": item.get("pcode", ""),
-                    "pub_time": clean_text(item.get("pubtime", "")),
+                    "pub_time": pub_time,
                     "summary": clean_text(item.get("summary", "")),
                     "content": clean_text(item.get("content", "")),
-                    "department": clean_text(item.get("source", "")),
+                    "department": department,
                 }
             )
 
@@ -186,6 +226,10 @@ def get_facet_info(data: dict) -> dict:
 
 def fetch_detail_page(url: str, timeout: int = 30) -> dict:
     """Fetch and parse a policy detail page."""
+    url = validate_source_url(url, ALLOWED_HOSTS)
+    if BeautifulSoup is None:
+        raise RuntimeError("beautifulsoup4 is required: pip install beautifulsoup4")
+
     cache_key = _cache._key("detail", url)
     cached = _cache.get(cache_key, max_age=86400)
     if cached:
@@ -202,46 +246,61 @@ def fetch_detail_page(url: str, timeout: int = 30) -> dict:
         "source": "",
     }
 
-    if BeautifulSoup is not None:
-        soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(resp.text, "html.parser")
 
-        # Try common title selectors
-        title_node = (
-            soup.select_one("h1")
-            or soup.select_one(".article-title")
-            or soup.select_one(".title")
-            or soup.select_one("h2")
-        )
-        if title_node:
-            result["title"] = clean_text(title_node.get_text(" ", strip=True))
+    # Try common title selectors
+    title_node = (
+        soup.select_one("h1")
+        or soup.select_one(".article-title")
+        or soup.select_one(".title")
+        or soup.select_one("h2")
+    )
+    if title_node:
+        result["title"] = clean_text(title_node.get_text(" ", strip=True))
 
-        # Try content selectors
-        content_node = (
-            soup.select_one(".article-content")
-            or soup.select_one(".content")
-            or soup.select_one("#content")
-            or soup.select_one(".pages_content")
-        )
-        if content_node:
-            result["content_text"] = clean_text(content_node.get_text("\n", strip=True))
+    # Try content selectors
+    content_node = (
+        soup.select_one(".article-content")
+        or soup.select_one(".content")
+        or soup.select_one("#content")
+        or soup.select_one(".pages_content")
+    )
+    if content_node:
+        for tag in content_node.select("script, style"):
+            tag.decompose()
+        result["content_text"] = clean_multiline_text(content_node.get_text("\n", strip=True))
 
-        # Try date
-        date_node = soup.select_one(".date, .time, .pub-date, .publish-time")
-        if date_node:
-            result["publish_date"] = clean_text(date_node.get_text(" ", strip=True))
+    # Try date
+    date_node = soup.select_one(".date, .time, .pub-date, .publish-time")
+    if date_node:
+        result["publish_date"] = clean_text(date_node.get_text(" ", strip=True))
 
-        # Try source
-        source_node = soup.select_one(".source, .origin")
-        if source_node:
-            result["source"] = clean_text(source_node.get_text(" ", strip=True))
+    # Try source
+    source_node = soup.select_one(".source, .origin")
+    if source_node:
+        result["source"] = clean_text(source_node.get_text(" ", strip=True))
 
-    _cache.set(cache_key, result)
+    if result["title"] or result["content_text"]:
+        _cache.set(cache_key, result)
     return result
 
 
 # ---------------------------------------------------------------------------
 # Search and collect
 # ---------------------------------------------------------------------------
+
+
+def _extract_total_count(data: dict) -> int:
+    search_vo = (data or {}).get("searchVO") or {}
+    top_total = int(search_vo.get("totalCount") or 0)
+    if top_total > 0:
+        return top_total
+    cat_map = search_vo.get("catMap") or {}
+    return sum(
+        int(cat_data.get("totalCount") or 0)
+        for cat_data in cat_map.values()
+        if isinstance(cat_data, dict)
+    )
 
 
 def search_collect(
@@ -256,7 +315,10 @@ def search_collect(
     timeout: int = 30,
 ) -> list[dict]:
     """Search and collect results across paginated results."""
+    if max_items <= 0:
+        return []
     records = []
+    seen_keys: set[str] = set()
     page = 0
     page_size = min(max_items, 50)  # Fetch up to 50 per page
 
@@ -277,15 +339,28 @@ def search_collect(
         if not items:
             break
 
+        added_this_page = 0
         for item in items:
             if len(records) >= max_items:
                 break
+            dedup_key = item.get("url") or f"{item.get('category')}:{item.get('title')}"
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
             records.append(item)
+            added_this_page += 1
 
-        # Check if there are more pages
-        search_vo = data.get("searchVO", {})
-        total = search_vo.get("totalCount", 0)
-        if (page + 1) * page_size >= total:
+        if added_this_page == 0:
+            break
+
+        search_vo = (data or {}).get("searchVO") or {}
+        total_pages = int(search_vo.get("totalpage") or 0)
+        total = _extract_total_count(data)
+        if total_pages > 0 and page + 1 >= total_pages:
+            break
+        if total > 0 and len(records) >= total:
+            break
+        if total == 0 and total_pages == 0 and len(items) < page_size:
             break
         page += 1
 
@@ -314,8 +389,8 @@ def save_results(records: list[dict], output_dir: Path, keyword: str = "") -> Pa
         dept_counts[dept] = dept_counts.get(dept, 0) + 1
         cat = row.get("category", "") or "未知"
         cat_counts[cat] = cat_counts.get(cat, 0) + 1
-        pub_time = row.get("pub_time", "")
-        year_match = re.search(r"(\d{4})", pub_time)
+        pub_time = _format_pubtime(row.get("pub_time", ""))
+        year_match = re.search(r"\b((?:19|20)\d{2})\b", pub_time)
         if year_match:
             y = year_match.group(1)
             year_counts[y] = year_counts.get(y, 0) + 1
@@ -409,12 +484,13 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
-    output_dir = Path(args.output).expanduser().resolve()
-    logger = setup_logger(output_dir, name="gov_policy_library")
+    if args.size <= 0:
+        parser.error("--size must be a positive integer")
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
 
     if args.no_cache:
-        global _cache
-        _cache = _CacheManager(enabled=False, namespace="gov-policy-lib")
+        _cache.enabled = False
     if args.cache_stats:
         stats = _cache.stats()
         print(f"Cache: {stats['entries']} entries, {stats['size_kb']} KB")
@@ -426,13 +502,26 @@ def main() -> int:
         return 0
 
     if args.info:
-        detail = fetch_detail_page(args.info)
+        if BeautifulSoup is None:
+            print("Error: pip install beautifulsoup4", file=sys.stderr)
+            return 1
+        limiter, forced = init_limiter(args.rate_limit)
+        limiter.init_for_task(estimated_requests=1, forced_mode=forced)
+        try:
+            detail = fetch_detail_page(args.info, timeout=args.timeout)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
         print(json.dumps(detail, ensure_ascii=False, indent=2))
+        limiter.print_summary()
         return 0
 
     if not args.search:
         parser.print_help()
         return 1
+
+    output_dir = Path(args.output).expanduser().resolve()
+    logger = setup_logger(output_dir, name="gov_policy_library")
 
     limiter, forced = init_limiter(args.rate_limit)
     limiter.init_for_task(
@@ -441,6 +530,7 @@ def main() -> int:
 
     search_field = "content" if args.range == "content" else "title"
     cat_key = CATEGORY_MAP.get(args.category, "")
+    sort_key = SORT_MAP.get(args.sort, "score")
 
     logger.info(
         "Start: keyword=%s, field=%s, category=%s, size=%d",
@@ -450,20 +540,25 @@ def main() -> int:
         args.size,
     )
 
-    records = search_collect(
-        keyword=args.search,
-        max_items=args.size,
-        search_field=search_field,
-        sort=args.sort,
-        category=cat_key,
-        year=args.year or "",
-        department=args.department or "",
-        timeout=args.timeout,
-    )
+    try:
+        records = search_collect(
+            keyword=args.search,
+            max_items=args.size,
+            search_field=search_field,
+            sort=sort_key,
+            category=cat_key,
+            year=args.year or "",
+            department=args.department or "",
+            timeout=args.timeout,
+        )
+    except Exception as e:
+        logger.error("Search failed: %s", e)
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
     if not records:
         print("No results found.")
-        return 1
+        return 0
 
     # Print summary
     print(f"Found {len(records)} results:")
@@ -480,8 +575,8 @@ def main() -> int:
         print()
 
     # Save
-    save_results(records, output_dir, keyword=args.search)
-    print(f"Results saved to: {output_dir}")
+    saved_root = save_results(records, output_dir, keyword=args.search)
+    print(f"Results saved to: {saved_root}")
     limiter.print_summary()
     logger.info("Done: %d records", len(records))
     return 0

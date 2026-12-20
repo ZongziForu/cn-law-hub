@@ -22,6 +22,7 @@ from urllib.parse import urljoin
 
 from common import (
     _CacheManager,
+    clean_multiline_text,
     clean_text,
     create_crawler_headers,
     ensure_dir,
@@ -31,11 +32,14 @@ from common import (
     render_markdown_report,
     sanitize_filename,
     setup_logger,
+    validate_source_url,
     write_csv,
     write_json,
     write_jsonl,
     write_text,
 )
+
+ALLOWED_HOSTS = ("moj.gov.cn",)
 
 try:
     from bs4 import BeautifulSoup
@@ -74,7 +78,9 @@ def fetch_search_page(
     timeout: int = 30,
 ):
     """Fetch search results page from the MoJ law database."""
-    cache_key = _cache._key("search", keyword, str(page), search_range, status)
+    cache_key = _cache._key(
+        "search", keyword, str(page), str(page_size), search_range, status
+    )
     cached = _cache.get(cache_key, max_age=1800)
     if cached:
         return cached
@@ -168,25 +174,39 @@ def parse_search_results(html: str) -> tuple[list[dict], int]:
         eff_date = ""
         status_text = ""
 
-        date_matches = re.findall(r"(\d{4}-\d{2}-\d{2})", text)
-        if date_matches:
-            # Usually the first date is publish date, second is effective date
-            if "公布" in text:
-                pub_match = re.search(r"(\d{4}-\d{2}-\d{2})公布", text)
-                if pub_match:
-                    pub_date = pub_match.group(1)
-                eff_match = re.search(r"(\d{4}-\d{2}-\d{2})施行", text)
-                if eff_match:
-                    eff_date = eff_match.group(1)
-            else:
+        pub_match = re.search(r"(\d{4}-\d{2}-\d{2})\s*(?:公布|发布)", text)
+        eff_match = re.search(r"(\d{4}-\d{2}-\d{2})\s*施行", text)
+        if pub_match:
+            pub_date = pub_match.group(1)
+        if eff_match:
+            eff_date = eff_match.group(1)
+        if not pub_date and not eff_date:
+            date_matches = re.findall(r"(\d{4}-\d{2}-\d{2})", text)
+            if date_matches:
                 pub_date = date_matches[0]
                 if len(date_matches) > 1:
                     eff_date = date_matches[1]
 
-        if "现行有效" in text:
-            status_text = "现行有效"
-        elif "已修改" in text:
-            status_text = "已修改"
+        # Extract validity status from dedicated status element first, then non-title lines
+        status_node = item.select_one(".status, .effect, .sxx, .tag, span[class*='status']")
+        status_scope = (
+            clean_text(status_node.get_text(" ", strip=True))
+            if status_node
+            else "\n".join(
+                l.strip() for l in text.split("\n") if l.strip() and l.strip() != title
+            )
+        )
+        for candidate_label, normalized in (
+            ("已废止", "已废止"),
+            ("已失效", "已废止"),
+            ("失效", "已废止"),
+            ("尚未生效", "尚未生效"),
+            ("已修改", "已修改"),
+            ("现行有效", "现行有效"),
+        ):
+            if candidate_label in status_scope:
+                status_text = normalized
+                break
 
         records.append(
             {
@@ -210,6 +230,10 @@ def parse_search_results(html: str) -> tuple[list[dict], int]:
 
 def fetch_detail(detail_url: str, timeout: int = 30) -> dict:
     """Fetch and parse a regulation detail page."""
+    detail_url = validate_source_url(detail_url, ALLOWED_HOSTS)
+    if BeautifulSoup is None:
+        raise RuntimeError("beautifulsoup4 is required: pip install beautifulsoup4")
+
     cache_key = _cache._key("detail", detail_url)
     cached = _cache.get(cache_key, max_age=86400)
     if cached:
@@ -225,28 +249,30 @@ def fetch_detail(detail_url: str, timeout: int = 30) -> dict:
         "full_html": resp.text,
     }
 
-    if BeautifulSoup is not None:
-        soup = BeautifulSoup(resp.text, "html.parser")
-        title_node = (
-            soup.select_one("h1")
-            or soup.select_one(".article-title")
-            or soup.select_one(".title")
-            or soup.select_one("h2")
-        )
-        if title_node:
-            result["title"] = clean_text(title_node.get_text(" ", strip=True))
+    soup = BeautifulSoup(resp.text, "html.parser")
+    title_node = (
+        soup.select_one("h1")
+        or soup.select_one(".article-title")
+        or soup.select_one(".title")
+        or soup.select_one("h2")
+    )
+    if title_node:
+        result["title"] = clean_text(title_node.get_text(" ", strip=True))
 
-        content_node = (
-            soup.select_one(".article-content")
-            or soup.select_one(".content")
-            or soup.select_one("#content")
-            or soup.select_one(".pages_content")
-            or soup.select_one("main")
-        )
-        if content_node:
-            result["content_text"] = clean_text(content_node.get_text("\n", strip=True))
+    content_node = (
+        soup.select_one(".article-content")
+        or soup.select_one(".content")
+        or soup.select_one("#content")
+        or soup.select_one(".pages_content")
+        or soup.select_one("main")
+    )
+    if content_node:
+        for tag in content_node.select("script, style"):
+            tag.decompose()
+        result["content_text"] = clean_multiline_text(content_node.get_text("\n", strip=True))
 
-    _cache.set(cache_key, result)
+    if result["title"] or result["content_text"]:
+        _cache.set(cache_key, result)
     return result
 
 
@@ -383,16 +409,17 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
+    if args.size <= 0:
+        parser.error("--size must be a positive integer")
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
+
     if BeautifulSoup is None:
         print("Error: pip install beautifulsoup4", file=sys.stderr)
         return 1
 
-    output_dir = Path(args.output).expanduser().resolve()
-    logger = setup_logger(output_dir, name="moj_law_crawler")
-
     if args.no_cache:
-        global _cache
-        _cache = _CacheManager(enabled=False, namespace="moj-law-db")
+        _cache.enabled = False
     if args.cache_stats:
         stats = _cache.stats()
         print(f"Cache: {stats['entries']} entries, {stats['size_kb']} KB")
@@ -404,13 +431,25 @@ def main() -> int:
         return 0
 
     if args.info:
-        detail = fetch_detail(args.info)
-        print(json.dumps(detail, ensure_ascii=False, indent=2))
+        limiter, forced = init_limiter(args.rate_limit)
+        limiter.init_for_task(estimated_requests=1, forced_mode=forced)
+        try:
+            detail = fetch_detail(args.info, timeout=args.timeout)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+        # Omit bulky raw HTML from CLI stdout output
+        display = {k: v for k, v in detail.items() if k != "full_html"}
+        print(json.dumps(display, ensure_ascii=False, indent=2))
+        limiter.print_summary()
         return 0
 
     if not args.search:
         parser.print_help()
         return 1
+
+    output_dir = Path(args.output).expanduser().resolve()
+    logger = setup_logger(output_dir, name="moj_law_crawler")
 
     limiter, forced = init_limiter(args.rate_limit)
     limiter.init_for_task(
@@ -425,17 +464,22 @@ def main() -> int:
         args.size,
     )
 
-    records = search_collect(
-        keyword=args.search,
-        max_items=args.size,
-        search_range=args.range,
-        status=args.status,
-        timeout=args.timeout,
-    )
+    try:
+        records = search_collect(
+            keyword=args.search,
+            max_items=args.size,
+            search_range=args.range,
+            status=args.status,
+            timeout=args.timeout,
+        )
+    except Exception as e:
+        logger.error("Search failed: %s", e)
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
     if not records:
         print("No results found.")
-        return 1
+        return 0
 
     print(f"Found {len(records)} results:")
     for i, rec in enumerate(records, 1):
@@ -450,8 +494,8 @@ def main() -> int:
             print(f"     链接: {rec['detail_url']}")
         print()
 
-    save_results(records, output_dir, keyword=args.search)
-    print(f"Results saved to: {output_dir}")
+    saved_root = save_results(records, output_dir, keyword=args.search)
+    print(f"Results saved to: {saved_root}")
     limiter.print_summary()
     logger.info("Done: %d records", len(records))
     return 0

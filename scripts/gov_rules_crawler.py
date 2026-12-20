@@ -10,6 +10,7 @@ Usage:
 
 import argparse
 import base64
+import hashlib
 import json
 import re
 import sys
@@ -19,6 +20,7 @@ from urllib.parse import quote, urljoin, urlparse
 from common import (
     DEFAULT_USER_AGENT,
     _CacheManager,
+    clean_multiline_text,
     clean_text,
     create_crawler_headers,
     ensure_dir,
@@ -30,11 +32,14 @@ from common import (
     sanitize_filename,
     setup_logger,
     unique_path,
+    validate_source_url,
     write_csv,
     write_json,
     write_jsonl,
     write_text,
 )
+
+ALLOWED_HOSTS = ("gov.cn",)
 
 try:
     from bs4 import BeautifulSoup
@@ -77,22 +82,24 @@ class AthenaAuth:
         encrypted = public_key.encrypt(seed.encode("utf-8"), padding.PKCS1v15())
         return quote(base64.b64encode(encrypted).decode("ascii"), safe="")
 
-    def discover(self) -> None:
-        resp = http_request("GET", INDEX_URL, headers=HEADERS)
+    def discover(self, timeout: int = 30) -> None:
+        resp = http_request("GET", INDEX_URL, headers=HEADERS, timeout=timeout)
         resp.encoding = "utf-8"
         html = resp.text
         script_match = re.search(r'<script src="(index\.js\?[^"]+)"></script>', html)
         if not script_match:
             raise RuntimeError("Cannot find index.js")
-        script_url = urljoin(INDEX_URL, script_match.group(1))
-        script_text = http_request("GET", script_url).text
+        script_url = validate_source_url(urljoin(INDEX_URL, script_match.group(1)), ALLOWED_HOSTS)
+        script_resp = http_request("GET", script_url, headers=HEADERS, timeout=timeout)
+        script_resp.encoding = "utf-8"
+        script_text = script_resp.text
         auth_match = re.search(
             r'var s="(?P<base>https://[^"]+)",o=encodeURIComponent\(a\("(?P<pub>[^"]+)","(?P<seed>[^"]+)"\)\),c=encodeURIComponent\("(?P<name>[^"]+)"\)',
             script_text,
         )
         if not auth_match:
             raise RuntimeError("Cannot extract auth params from JS")
-        self.base_url = auth_match.group("base")
+        self.base_url = validate_source_url(auth_match.group("base"), ALLOWED_HOSTS)
         self.app_key = self.build_key(auth_match.group("pub"), auth_match.group("seed"))
         self.app_name = quote(auth_match.group("name"), safe="")
 
@@ -194,16 +201,30 @@ def search_page(
         "pageNo": page_no,
         "granularity": "ALL",
     }
-    resp = http_request(
-        "POST",
-        f"{auth.base_url}{QUERY_ENDPOINT_PATH}",
-        json=payload,
-        headers=auth.headers(),
-        timeout=timeout,
-    )
+    try:
+        resp = http_request(
+            "POST",
+            f"{auth.base_url}{QUERY_ENDPOINT_PATH}",
+            json=payload,
+            headers=auth.headers(),
+            timeout=timeout,
+        )
+    except RuntimeError as e:
+        # Auto re-discover once when Athena RSA auth expires (HTTP 401/403)
+        if "HTTP 401" in str(e) or "HTTP 403" in str(e):
+            auth.discover(timeout=timeout)
+            resp = http_request(
+                "POST",
+                f"{auth.base_url}{QUERY_ENDPOINT_PATH}",
+                json=payload,
+                headers=auth.headers(),
+                timeout=timeout,
+            )
+        else:
+            raise
     data = resp.json()
-    if data["resultCode"]["code"] != 200:
-        raise RuntimeError(f"Search failed: {data['resultCode']}")
+    if (data.get("resultCode") or {}).get("code") != 200:
+        raise RuntimeError(f"Search failed: {data.get('resultCode')}")
     result = data["result"]["data"]
     _cache.set(cache_key, result)
     return result
@@ -215,6 +236,10 @@ def search_page(
 
 
 def parse_detail_page(detail_url: str, timeout: int = 30) -> dict:
+    detail_url = validate_source_url(detail_url, ALLOWED_HOSTS)
+    if BeautifulSoup is None:
+        raise RuntimeError("beautifulsoup4 is required: pip install beautifulsoup4")
+
     cache_key = _cache._key("detail_html", detail_url)
     cached = _cache.get(cache_key, max_age=86400)
     if cached:
@@ -230,41 +255,42 @@ def parse_detail_page(detail_url: str, timeout: int = 30) -> dict:
     )
     resp.encoding = "utf-8"
     html = resp.text
-    if BeautifulSoup is not None:
-        soup = BeautifulSoup(html, "html.parser")
-        content_node = soup.select_one(".pages_content")
-        text_content = clean_text(
-            content_node.get_text("\n", strip=True) if content_node else ""
-        )
-        attachments = []
-        for anchor in soup.select(
-            'a[href][appendix="true"], a[href][data-appendix="true"]'
-        ):
-            href = anchor.get("href")
-            if not href:
-                continue
-            attachments.append(
-                {
-                    "title": clean_text(
-                        anchor.get_text(" ", strip=True) or anchor.get("title") or ""
-                    ),
-                    "url": urljoin(detail_url, href),
-                }
-            )
+    soup = BeautifulSoup(html, "html.parser")
+    content_node = soup.select_one(".pages_content")
+    if content_node:
+        for tag in content_node.select("script, style"):
+            tag.decompose()
+        text_content = clean_multiline_text(content_node.get_text("\n", strip=True))
     else:
         text_content = ""
-        attachments = []
+    attachments = []
+    for anchor in soup.select(
+        'a[href][appendix="true"], a[href][data-appendix="true"]'
+    ):
+        href = anchor.get("href")
+        if not href:
+            continue
+        attachments.append(
+            {
+                "title": clean_text(
+                    anchor.get_text(" ", strip=True) or anchor.get("title") or ""
+                ),
+                "url": urljoin(detail_url, href),
+            }
+        )
     result = {"html": html, "text": text_content, "attachments": attachments}
-    _cache.set(cache_key, result)
+    if text_content or attachments:
+        _cache.set(cache_key, result)
     return result
 
 
 def download_file(url: str, path: Path, timeout: int = 60) -> Path:
+    url = validate_source_url(url, ALLOWED_HOSTS)
     resp = http_request(
-        "GET", url, headers={"User-Agent": DEFAULT_USER_AGENT}, timeout=timeout
+        "GET", url, headers={"User-Agent": DEFAULT_USER_AGENT}, timeout=timeout, stream=True
     )
     final_path = unique_path(path)
-    with final_path.open("wb") as fh:
+    with resp, final_path.open("wb") as fh:
         for chunk in resp.iter_content(chunk_size=1024 * 64):
             if chunk:
                 fh.write(chunk)
@@ -285,10 +311,13 @@ def search_category(
     page_size: int = 500,
     timeout: int = 30,
 ) -> list[dict]:
+    if max_items is not None and max_items <= 0:
+        return []
     records = []
     page_no = 1
     total = None
     page_count = None
+    kw_tokens = [tok for tok in keyword.lower().split() if tok] if keyword else []
     while True:
         if max_pages is not None and page_no > max_pages:
             break
@@ -311,7 +340,7 @@ def search_category(
         for item in items:
             title = clean_text(item.get("f_202321360426"))
             detail_url = clean_text(item.get("doc_pub_url"))
-            if keyword and keyword.lower() not in title.lower():
+            if kw_tokens and not all(tok in title.lower() for tok in kw_tokens):
                 continue
             record = {
                 "source": "gov_rules",
@@ -349,6 +378,7 @@ def save_results(
     output_dir: Path,
     category_name: str,
     download_files: bool = True,
+    timeout: int = 30,
 ) -> Path:
     category_root = ensure_dir(
         output_dir / sanitize_filename(category_name, category_name)
@@ -359,11 +389,12 @@ def save_results(
         for record in records:
             if not record.get("detail_url"):
                 continue
+            download_errors = []
             try:
-                record_dir = ensure_dir(
-                    files_root / sanitize_filename(record["title"], "rule")
-                )
-                detail = parse_detail_page(record["detail_url"])
+                url_hash = hashlib.sha256(record["detail_url"].encode("utf-8")).hexdigest()[:8]
+                dir_name = sanitize_filename(f"{record['title']}_{url_hash}", f"rule_{url_hash}")
+                record_dir = ensure_dir(files_root / dir_name)
+                detail = parse_detail_page(record["detail_url"], timeout=timeout)
                 html_path = record_dir / "page.html"
                 txt_path = record_dir / "page.txt"
                 html_path.write_text(detail["html"], encoding="utf-8")
@@ -373,19 +404,24 @@ def save_results(
                 attachment_files = []
                 for att in detail["attachments"]:
                     try:
-                        ext = Path(urlparse(att["url"]).path).suffix or ""
+                        raw_ext = Path(urlparse(att["url"]).path).suffix or ""
+                        ext = raw_ext if re.fullmatch(r"\.[A-Za-z0-9]{1,10}", raw_ext) else ""
                         filename = sanitize_filename(att["title"], "attachment")
                         saved_path = download_file(
-                            att["url"], record_dir / f"{filename}{ext}"
+                            att["url"], record_dir / f"{filename}{ext}", timeout=max(timeout, 60)
                         )
                         attachment_files.append(
                             str(saved_path.relative_to(category_root))
                         )
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        download_errors.append(f"attachment {att.get('url', '')}: {e}")
+                        print(f"  [warn] Attachment download failed: {e}", file=sys.stderr)
                 record["attachment_files"] = attachment_files
-            except Exception:
-                pass
+            except Exception as e:
+                download_errors.append(f"detail {record['detail_url']}: {e}")
+                print(f"  [warn] Detail fetch failed for '{record.get('title', '')}': {e}", file=sys.stderr)
+            if download_errors:
+                record["download_errors"] = download_errors
 
     write_jsonl(category_root / "metadata.jsonl", records)
     write_csv(category_root / "metadata.csv", records)
@@ -460,6 +496,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if args.size is not None and args.size <= 0:
+        parser.error("--size must be a positive integer")
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
     if BeautifulSoup is None:
         print("Error: pip install beautifulsoup4", file=sys.stderr)
         return 1
@@ -467,12 +507,8 @@ def main() -> int:
         print("Error: pip install cryptography", file=sys.stderr)
         return 1
 
-    output_dir = Path(args.output).expanduser().resolve()
-    logger = setup_logger(output_dir, name="gov_rules_crawler")
-
     if args.no_cache:
-        global _cache
-        _cache = _CacheManager(enabled=False, namespace="npc-law-db-govrules")
+        _cache.enabled = False
     if args.cache_stats:
         stats = _cache.stats()
         print(f"Cache: {stats['entries']} entries, {stats['size_kb']} KB")
@@ -484,7 +520,13 @@ def main() -> int:
         return 0
 
     if args.info:
-        detail = parse_detail_page(args.info)
+        limiter, forced = init_limiter(args.rate_limit)
+        limiter.init_for_task(estimated_requests=1, forced_mode=forced)
+        try:
+            detail = parse_detail_page(args.info, timeout=args.timeout)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
         print(
             json.dumps(
                 {
@@ -495,7 +537,11 @@ def main() -> int:
                 indent=2,
             )
         )
+        limiter.print_summary()
         return 0
+
+    output_dir = Path(args.output).expanduser().resolve()
+    logger = setup_logger(output_dir, name="gov_rules_crawler")
 
     limiter, forced = init_limiter(args.rate_limit)
     categories = args.categories or DEFAULT_CATEGORIES
@@ -514,7 +560,7 @@ def main() -> int:
     print("Discovering API auth...", file=sys.stderr)
     auth = AthenaAuth()
     try:
-        auth.discover()
+        auth.discover(timeout=args.timeout)
         print(f"  Auth OK: {auth.base_url}", file=sys.stderr)
     except Exception as e:
         logger.error("Auth failed: %s", e)
@@ -533,7 +579,9 @@ def main() -> int:
                 page_size=args.page_size,
                 timeout=args.timeout,
             )
-            category_root = save_results(records, output_dir, category, download_files)
+            category_root = save_results(
+                records, output_dir, category, download_files, timeout=args.timeout
+            )
             results.append(
                 {
                     "category": category,
@@ -553,6 +601,8 @@ def main() -> int:
     write_json(output_dir / "summary.json", summary)
     limiter.print_summary()
     logger.info("All done: %s", output_dir)
+    if results and all("error" in r for r in results):
+        return 1
     return 0
 
 
